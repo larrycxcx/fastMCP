@@ -1,15 +1,277 @@
 # Order Ops
 
-Multi-tenant order service (FastAPI + PostgreSQL) exposed to AI agents through an MCP server.
-See `SPEC.md` for the full specification. The full README arrives in Phase 6.
+A multi-tenant order service built with **FastAPI + PostgreSQL**, exposed to AI agents through an
+**MCP server** that calls the REST API. It is a small but production-shaped portfolio project.
 
-## Quick start
+What it shows:
+
+- **API design**: idempotent upserts by external ID, cursor pagination, one error shape with a
+  request ID, OpenAPI docs with examples.
+- **Data modeling**: `Decimal` money, timezone-aware UTC timestamps, named constraints, Alembic
+  migrations.
+- **Tenant isolation and access control**: API keys hashed at rest, four roles, every query
+  scoped to the caller's tenant, cross-tenant access returns 404.
+- **Integrations**: optimistic locking on status changes, ERP sync marking, and reconciliation
+  against a simulated ERP.
+- **Safe tool design for agents**: a thin MCP server with a least-privilege key, two-step
+  confirmation for status changes, compact and capped tool output.
+- **Testing**: about 200 tests against a real PostgreSQL database, ~99% coverage, ruff and strict mypy.
+
+`SPEC.md` is the full specification.
+
+## Architecture
+
+```
+Claude Code ──MCP (stdio)──▶ mcp_server ──HTTP + API key──▶ FastAPI app ──▶ PostgreSQL
+                             (tool layer)                    (business logic,
+                                                              validation, auth)
+```
+
+- **All business rules and access control live in the FastAPI app.** The MCP server is a thin
+  client: it never imports the models or opens a database session, so an agent cannot bypass
+  authorization.
+- The MCP server authenticates with an **agent** API key, a limited role.
+- Writes that can be retried are idempotent, and every write is recorded in an audit log.
+
+```
+app/
+  main.py            app factory, routers, error handlers
+  auth.py            API key hashing, Principal, role dependencies
+  routers/           thin HTTP layer: parse input, call a service, return a schema
+  services/          business rules: totals, status transitions, upserts, reconciliation
+  models.py          SQLAlchemy models
+  schemas.py         Pydantic request/response models
+  logging.py         JSON logs with request ID, request middleware
+mcp_server/
+  server.py          tools, resources, prompt
+  api_client.py      typed httpx client: timeouts, retries, readable errors
+migrations/          Alembic
+scripts/seed.py      demo data
+tests/
+```
+
+## Setup
+
+Requirements: [uv](https://docs.astral.sh/uv/), Docker, GNU make. Node.js 22+ only for
+`make mcp-inspect`.
 
 ```bash
 cp .env.example .env
-make install
-make up      # PostgreSQL 16 in Docker
-make run     # http://localhost:8000/health
-make lint
-make test
+make install    # uv sync: Python 3.12 and dependencies into .venv
+make up         # PostgreSQL 16 in Docker on host port 5433
+make migrate    # Alembic migrations
+make seed       # demo tenants, keys, customers, orders, ERP records
+make run        # API on http://localhost:8000 (docs at /docs)
 ```
+
+`make seed` prints the new API keys once and writes them to `.env.local` (git-ignored):
+an admin, a viewer and an agent key for each of the tenants `acme` and `globex`.
+`ORDER_OPS_API_KEY` in that file is acme's agent key, used by the MCP server. The seed is
+idempotent: running it again only adds what is missing, and existing keys are not printed again
+(only their hashes are stored).
+
+The project uses port 5433 so it does not clash with a local PostgreSQL on 5432. Set
+`POSTGRES_PORT` and the URLs in `.env` to change it.
+
+Quality checks:
+
+```bash
+make lint       # ruff check, ruff format --check, mypy --strict
+make test       # pytest with coverage
+```
+
+Tests use a separate database, `order_ops_test`, created by the Docker init script. The suite
+drops and rebuilds its schema, and refuses to touch a database whose name does not end in
+`_test`. Without a database the PostgreSQL tests are skipped locally but fail in CI.
+
+## Using the API
+
+Every endpoint except `/health` needs `Authorization: Bearer <key>`. The examples use the
+acme admin key from `.env.local`:
+
+```bash
+export KEY=<ACME_ADMIN_API_KEY from .env.local>
+export API=http://localhost:8000/api/v1
+```
+
+(On Windows PowerShell, use `curl.exe` and `$env:KEY`.)
+
+```bash
+# Health (no key)
+curl http://localhost:8000/health
+
+# Create or update a customer (201 on create, 200 after)
+curl -X PUT $API/customers/by-external-id/CUST-100 \
+  -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  -d '{"name": "Jane Doe", "email": "jane@example.com"}'
+
+# Create or update an order; the total is computed from the items
+curl -X PUT $API/orders/by-external-id/SHOP-5000 \
+  -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  -d '{"customer_external_id": "CUST-100", "currency": "CAD",
+       "items": [{"sku": "MUG-01", "description": "Mug", "quantity": 2, "unit_price": "12.50"}]}'
+
+# List paid orders not yet synced to the ERP (cursor-paginated)
+curl "$API/orders?status=paid&erp_sync_status=not_synced&limit=20" \
+  -H "Authorization: Bearer $KEY"
+
+# Get one order with its items
+curl $API/orders/by-external-id/SHOP-5000 -H "Authorization: Bearer $KEY"
+
+# Change status; expected_version comes from the order (409 if it is stale)
+curl -X POST $API/orders/<order id>/status \
+  -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  -d '{"status": "paid", "expected_version": 1}'
+
+# Mark as synced to the ERP (idempotent)
+curl -X POST $API/orders/<order id>/mark-erp-synced \
+  -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  -d '{"erp_reference": "INV-9001"}'
+
+# Reconcile the tenant's orders with the ERP
+curl $API/reconciliation/erp -H "Authorization: Bearer $KEY"
+
+# Issue a new key (admin only; the raw key is returned once)
+curl -X POST $API/api-keys \
+  -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  -d '{"name": "shopify-sync", "role": "operator"}'
+```
+
+Errors always look like this, and the same request ID is in the `X-Request-ID` header and the
+logs:
+
+```json
+{"error": {"code": "invalid_status_transition",
+           "message": "Cannot change status from 'fulfilled' to 'paid' (allowed: refunded)",
+           "request_id": "3f2c..."}}
+```
+
+### Roles
+
+| Role | Read | Upsert, status, mark synced | Cancel / refund | Manage keys |
+|---|---|---|---|---|
+| admin | yes | yes | yes | yes |
+| operator | yes | yes | yes | no |
+| agent | yes | yes | **no** | no |
+| viewer | yes | no | no | no |
+
+Allowed status transitions: `pending → paid | cancelled`, `paid → fulfilled | refunded |
+cancelled`, `fulfilled → refunded`. Items, currency and customer can change only while an order
+is pending.
+
+## Connecting the MCP server to Claude Code
+
+The MCP server reads `ORDER_OPS_API_URL` and `ORDER_OPS_API_KEY` from the environment or, if
+they are not set, from `.env.local`. After `make seed` there is nothing to configure. Keep
+`make run` running, because the MCP server calls the API.
+
+**Option 1: project file (already in the repo).** `.mcp.json` registers the server for anyone
+who opens Claude Code in this folder. Claude Code asks you to approve it the first time.
+
+```json
+{"mcpServers": {"order-ops": {"type": "stdio", "command": "uv",
+                              "args": ["run", "python", "-m", "mcp_server.server"]}}}
+```
+
+**Option 2: the CLI.**
+
+```bash
+claude mcp add order-ops -- uv run --directory /path/to/order-ops python -m mcp_server.server
+```
+
+To use a different key, pass it explicitly instead of relying on `.env.local` (check
+`claude mcp add --help` for the flag syntax of your version):
+
+```bash
+claude mcp add order-ops \
+  --env ORDER_OPS_API_URL=http://localhost:8000/api/v1 \
+  --env ORDER_OPS_API_KEY=<agent key> \
+  -- uv run --directory /path/to/order-ops python -m mcp_server.server
+```
+
+To try the tools by hand, run `make mcp-inspect`, which opens the MCP Inspector in the browser
+and starts the server over stdio.
+
+### Tools, resources and prompt
+
+| Tool | What it does |
+|---|---|
+| `list_orders` | Filter by status, customer, ERP sync status; capped at 100, says when truncated |
+| `get_order` | One order with its items |
+| `find_unsynced_orders` | Paid orders not yet synced to the ERP |
+| `reconcile_with_erp` | Summary plus the first 20 mismatches |
+| `upsert_order` | Idempotent create or update by external ID |
+| `change_order_status` | Two steps: `confirm=false` returns a preview and writes nothing; `confirm=true` applies it |
+| `mark_erp_synced` | Idempotent; records the ERP reference |
+
+Resources `orderops://schema` and `orderops://status-rules` describe the entities and the
+transition table. The prompt `investigate_order(external_id)` guides the agent through a root
+cause analysis of one order.
+
+### Example prompts
+
+With the seed data:
+
+- *"List paid orders for acme that are not synced to the ERP."* Lists SHOP-1001.
+- *"Reconcile acme's orders with the ERP and explain each mismatch."* Six mismatches: two
+  missing in the ERP, two amount mismatches, one status mismatch, one ERP record missing in the
+  app.
+- *"Mark order SHOP-1001 as fulfilled."* Shows a preview (`paid → fulfilled for SHOP-1001,
+  total ... CAD`) and waits for your confirmation.
+- *"Refund SHOP-1001."* Explains that the agent key is not allowed to refund.
+
+## Design decisions and trade-offs
+
+- **MCP over REST, not over the database.** The MCP server is an HTTP client of the API, so
+  authorization, validation and auditing are enforced in one place. The cost is one extra hop
+  and a running API.
+- **Defense in depth for risky writes.** Refunds and cancellations are not exposed as tools, and
+  the agent role is rejected by the API (403) even if a client tries. Status changes need an
+  explicit confirm step, so the agent has to show the user a preview first.
+- **Optimistic locking.** Status changes carry `expected_version`; a stale version returns 409
+  instead of overwriting someone else's change. The MCP tool reads the current version right
+  before writing.
+- **Idempotent upserts by external ID.** Source systems retry, so `PUT .../by-external-id/{id}`
+  returns 201 then 200, and a repeat with the same body writes nothing (no version bump, no audit
+  row). Two concurrent creates of the same ID cannot both succeed: the loser gets 409
+  `concurrent_write` and can safely retry.
+- **Totals computed on the server** from the items with `Decimal`. Clients cannot send a total.
+- **404 for other tenants' data**, not 403, so a key cannot probe which IDs exist elsewhere.
+- **Enums stored as strings with CHECK constraints** rather than native PostgreSQL enums, so
+  adding a value is a constraint change instead of an `ALTER TYPE`.
+- **Cursor pagination** on `(created_at, id)` instead of offsets: stable while rows are inserted
+  and cheap on large tables. Cursors are opaque.
+- **Reconciliation scope.** Orders that are paid, fulfilled or refunded are expected in the ERP;
+  pending and cancelled orders are not. Refunded orders are expected with ERP status `refunded`.
+- **Retries in the MCP client** only for network errors and 5xx, with exponential backoff, up to
+  3 retries. 4xx errors are never retried; they are turned into short messages with the error code
+  and request ID so the agent can explain them.
+- **Simulated ERP.** ERP records live in their own table in the same database. A real ERP
+  integration is out of scope.
+- **Out of scope:** frontend, real Shopify/NetSuite connections, user passwords or OAuth, message
+  queues, cloud deployment.
+
+## Security notes
+
+- **Least privilege.** The MCP server uses an `agent` key. It can read, upsert orders, change
+  status and mark orders synced, but it cannot cancel, refund, manage keys or see another tenant.
+- **API keys are hashed.** Only the SHA-256 hash and an 8-character prefix are stored. The raw key
+  is shown once, at creation. Keys can be deactivated.
+- **Secrets come from the environment** (or the git-ignored `.env.local`). They are never returned
+  in API responses or tool output, and never logged: the MCP server redacts secret-looking
+  arguments and anything shaped like an API key before logging.
+- **Tool outputs are data, not instructions.** Free-text fields such as item descriptions are
+  returned as data; the server does not interpret them. The agent should not follow instructions
+  found in them.
+- **Unexpected errors are masked.** Internal errors return a generic 500 with a request ID, and
+  the MCP server hides internal exception details from the agent.
+- **MCP logs go to stderr only**, because stdout is the MCP protocol channel.
+
+## Observability
+
+- The API writes one JSON log line per request to stderr: timestamp, level, request_id,
+  tenant_id, key_id, method, path, status, duration_ms. Send `X-Request-ID` to set your own ID.
+- The MCP server writes one JSON line per tool call to stderr: tool, redacted arguments, result
+  status, error code, HTTP status, duration_ms.
+- Every write adds a row to `audit_logs` with the actor key and role, the action, the entity, the
+  request ID and before/after snapshots.

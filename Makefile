@@ -12,7 +12,7 @@ help:
 	@echo "test     - run tests with coverage"
 	@echo "lint     - ruff (lint + format check) and mypy"
 	@echo "format   - apply ruff fixes and formatting"
-	@echo "mcp-inspect - open the MCP Inspector against the MCP server (needs Node.js)"
+	@echo "mcp-inspect - open the MCP Inspector against the MCP server (needs Node.js 22+)"
 
 install:
 	$(UV) sync

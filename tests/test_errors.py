@@ -1,10 +1,13 @@
+import uuid
 from typing import Any
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy.orm import Session
 
 from app.errors import AppError
+from app.models import Customer, Tenant
 
 
 @pytest.fixture
@@ -77,3 +80,40 @@ def test_unhandled_exception_returns_generic_500(error_client: TestClient) -> No
     _assert_error_shape(response.json(), "internal_error", "req-500")
     assert "secret" not in response.text
     assert response.headers["X-Request-ID"] == "req-500"
+
+
+@pytest.mark.postgres
+def test_unique_violation_race_returns_409(app: FastAPI, db_session: Session) -> None:
+    """A real unique violation from PostgreSQL (e.g. two concurrent creates) maps to 409."""
+    db_session.add(Tenant(name="Race Ltd", slug="race"))
+    db_session.flush()
+
+    @app.get("/_test/duplicate")
+    def insert_duplicate() -> None:
+        with db_session.begin_nested():
+            db_session.add(Tenant(name="Race Ltd", slug="race"))
+            db_session.flush()
+
+    response = TestClient(app).get("/_test/duplicate", headers={"X-Request-ID": "req-race"})
+
+    assert response.status_code == 409
+    _assert_error_shape(response.json(), "concurrent_write", "req-race")
+
+
+@pytest.mark.postgres
+def test_other_integrity_errors_stay_500(app: FastAPI, db_session: Session) -> None:
+    """Only unique violations are treated as races; other constraint failures are bugs."""
+
+    @app.get("/_test/fk")
+    def insert_orphan() -> None:
+        with db_session.begin_nested():
+            db_session.add(
+                Customer(tenant_id=uuid.uuid4(), external_id="C-1", name="Nobody", email=None)
+            )
+            db_session.flush()
+
+    response = TestClient(app).get("/_test/fk", headers={"X-Request-ID": "req-fk"})
+
+    assert response.status_code == 500
+    _assert_error_shape(response.json(), "internal_error", "req-fk")
+    assert "foreign key" not in response.text.lower()

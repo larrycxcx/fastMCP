@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "order-ops": {
+      "type": "stdio",
+      "command": "uv",
+      "args": ["run", "python", "-m", "mcp_server.server"]
+    }
+  }
+}
