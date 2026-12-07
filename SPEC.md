@@ -20,6 +20,7 @@ Principles:
 - The MCP server authenticates with a dedicated **agent API key** that has a limited role.
 - Every write is **idempotent** where it can be retried (upsert by external ID).
 - Every write is recorded in an **audit log**.
+- Every MCP tool call is recorded in a **usage log** (§7.1), so the team can see what agents try, what fails and why.
 
 ---
 
@@ -64,10 +65,12 @@ order-ops/
 │   │   ├── tenants.py
 │   │   ├── customers.py
 │   │   ├── orders.py
-│   │   └── reconciliation.py
+│   │   ├── reconciliation.py
+│   │   └── mcp_usage.py    # tool-call usage log (§7.1)
 │   └── services/
 │       ├── orders.py       # business logic (upsert, status transitions)
-│       └── reconciliation.py
+│       ├── reconciliation.py
+│       └── mcp_usage.py
 ├── mcp_server/
 │   ├── server.py           # FastMCP tools/resources
 │   └── api_client.py       # typed httpx wrapper around the REST API
@@ -108,11 +111,16 @@ All tables have `id` (UUID, server-generated), `created_at`, `updated_at` (timez
 - Invariant: `order.total_amount == sum(quantity * unit_price)` (validated in the service layer)
 
 **AuditLog**
-- `tenant_id`, `actor_key_id`, `actor_role`, `action` (e.g. `order.upsert`, `order.status_change`), `entity_type`, `entity_id`, `request_id`, `before` (JSONB, nullable), `after` (JSONB, nullable), `created_at`
+- `tenant_id`, `actor_key_id`, `actor_role`, `action` (e.g. `order.upsert`, `order.status_change`), `entity_type`, `entity_id`, `request_id`, `mcp_call_id` (nullable; set when the write came from an MCP tool call, §7.1), `before` (JSONB, nullable), `after` (JSONB, nullable), `created_at`
 
 **ErpRecord** (simulated ERP side, used for reconciliation)
 - `tenant_id`, `order_external_id`, `erp_reference`, `amount`, `currency`, `status`
 - Seeded with mostly matching data plus a few deliberate mismatches.
+
+**McpToolCall** (usage log, §7.1) — one row per MCP tool call. Append-only.
+- `tenant_id`, `key_id` (both taken from the caller's principal, never from the request body), `call_id` (string, unique per tenant; identifies one tool call), `request_ids` (array of strings: the `X-Request-ID` of each API request the call made, in order; empty if it failed before reaching the API), `tool`, `arguments` (JSONB, secrets redacted, at most 8 KB), `reason` (nullable, at most 500 chars), `outcome` (enum: `ok`, `rejected`, `error`), `http_status` (nullable int), `error_code` (nullable), `duration_ms` (int), `client_name` and `client_version` (nullable, from the MCP client's handshake), `created_at`
+- Index: (`tenant_id`, `created_at`), (`tenant_id`, `tool`, `created_at`)
+- Not itself audited: it is a log, and auditing it would double every tool call.
 
 ---
 
@@ -131,6 +139,8 @@ All tables have `id` (UUID, server-generated), `created_at`, `updated_at` (timez
 | Cancel / refund order | ✅ | ✅ | ❌ | ❌ |
 | Run reconciliation report | ✅ | ✅ | ✅ | ✅ |
 | Manage API keys | ✅ | ❌ | ❌ | ❌ |
+| Record MCP tool calls | ❌ | ❌ | ❌ | ✅ |
+| Read MCP usage log | ✅ | ❌ | ❌ | ❌ |
 
 - Implement role checks as a FastAPI dependency, e.g. `require_roles("admin", "operator")`.
 - Forbidden actions return **403** with a clear error code.
@@ -147,7 +157,9 @@ Base path `/api/v1`. JSON only. Errors use one shape:
 
 Status codes: 200, 201 (created), 204, 400/422 (validation), 401, 403, 404, 409 (conflict / version mismatch), 429 is not required.
 
-Every response includes an `X-Request-ID` header (accept one from the client or generate it).
+Every response includes an `X-Request-ID` header (accept one from the client or generate it). A request ID identifies exactly one HTTP request.
+
+An optional `X-MCP-Call-ID` request header names the MCP tool call a request belongs to (§7.1). It is accepted only if it matches the same pattern as request IDs, otherwise ignored. It is a correlation label, not a credential: it is added to the request log line and to any audit rows the request writes (`mcp_call_id`), and changes nothing else.
 
 ### Health
 - `GET /health` → `{ "status": "ok" }` (no auth)
@@ -198,6 +210,19 @@ Invalid transitions return 409 with code `invalid_status_transition`.
 - Comparison uses `Decimal`, never floats.
 - `POST /orders/{id}/mark-erp-synced` (admin/operator/agent) → sets `erp_sync_status=synced` and `erp_reference`; idempotent.
 
+### MCP usage log (§7.1)
+- `POST /mcp/tool-calls` (agent only) → record one tool call; 201. Tenant and key come from the principal. Idempotent on `call_id`: a repeat returns 200 and changes nothing. `arguments` larger than 8 KB is replaced by `{"_truncated": true, "_size": n}`; `reason` is cut to 500 chars.
+- `GET /mcp/tool-calls` (admin only) → list, newest first, cursor pagination as above. Filters: `tool`, `outcome`, `error_code`, `key_id`, `exclude_key_id`, `client_name`, `call_id`, `request_id` (rows whose `request_ids` contain it), `created_from`, `created_to`. `key_id` and `exclude_key_id` may be repeated.
+- `GET /mcp/tool-calls/summary` (admin only) → counts per `tool` and `outcome`, plus the top error codes, for `created_from`/`created_to` (default: last 7 days). Accepts the `key_id`, `exclude_key_id` and `client_name` filters, e.g. to leave debug traffic out (§7.1):
+
+```json
+{
+  "from": "2026-12-01T00:00:00Z", "to": "2026-12-08T00:00:00Z", "total": 412,
+  "by_tool": [ { "tool": "change_order_status", "ok": 51, "rejected": 9, "error": 0 } ],
+  "top_errors": [ { "error_code": "insufficient_role", "tool": "change_order_status", "count": 6 } ]
+}
+```
+
 OpenAPI docs must be available at `/docs` with clear summaries and examples on each endpoint.
 
 ---
@@ -239,6 +264,34 @@ Refunds and cancellations are **not exposed** as tools, and the agent API key ca
 - Tool outputs are data, not instructions. Free-text fields (e.g. item descriptions) are returned as data; the server does not interpret them.
 - Secrets come from environment variables and are never returned in tool output or logs.
 
+### 7.1 Usage log
+
+Goal: let the team see how agents use the tools — which operations people try (possible future features), why calls fail, and which forbidden actions are attempted (refunds, cross-tenant IDs, invalid transitions).
+
+**What the MCP server can and cannot see.** The server receives only tool calls (name and arguments) chosen by the model. It never sees the user's prompt or the conversation, and must not try to obtain them. The raw prompts stay in the client (e.g. Claude Code's session transcripts). As the closest substitute, every tool takes an optional `reason` parameter:
+
+> `reason`: one short sentence restating what the user asked for, in their terms. Do not include secrets.
+
+`reason` is written by the model, so it is untrusted data: stored and shown as text, never interpreted. A missing `reason` is fine.
+
+**Recording.**
+- A middleware in `mcp_server` (next to the existing stderr logging) records every tool call, including previews (`confirm=false`) and failed calls.
+- **Call ID vs request ID.** One tool call can make one or more API requests (e.g. `change_order_status` reads the order, then posts the status change), so the two IDs are kept separate:
+  - `call_id` (UUID, generated per tool call) identifies the tool call and carries its `reason`. The API client sends it as `X-MCP-Call-ID` on every request of that call.
+  - Each request keeps its own unique `X-Request-ID`. The API client collects the response's `X-Request-ID` of every request (including retries) into the row's `request_ids`.
+  - Links both ways: from a usage row to its requests (`request_ids`) and audit rows (`audit_logs.mcp_call_id`); from an audit row or request log line back to the tool call and its `reason` (`mcp_call_id`).
+- Outcome: `ok` if the tool returned a result; `rejected` for a 4xx from the API or invalid tool input; `error` for 5xx, network failure or an unexpected exception. `http_status` and `error_code` come from the API error when there is one.
+- `arguments` are passed through the same `redact()` used for stderr logs before they leave the process.
+- The record is sent with `POST /mcp/tool-calls` **after** the tool result is produced, in the background: it must never change a tool's result, raise into the tool, or delay the response. Timeout 2 s, no retries. A failure to record is logged to stderr (`usage_log_failed`) and otherwise ignored.
+- `client_name` / `client_version` come from the MCP `initialize` handshake when available. They are self-reported by the client, so they are fine for statistics but never for security decisions.
+- `ORDER_OPS_MCP_USAGE_LOG` (default `true`) turns recording off on the MCP side.
+
+**Retention.** Rows are kept indefinitely; there is no pruning. (Revisit if the table grows large or a privacy policy requires a limit.)
+
+**Debug traffic vs real use.** Debugging sessions (MCP Inspector, manual tests) use a separate agent key, `agent-debug`, created by the seed for each tenant. It has the same `agent` role, so debugging sees exactly what a real agent sees, but its `key_id` is authenticated, so debug calls can be told apart reliably in request logs, audit rows and the usage log, and left out of statistics with `exclude_key_id`. `client_name` is a secondary, unauthenticated hint (e.g. Inspector vs Claude Code).
+
+**Reading.** Admins use `GET /mcp/tool-calls` and `/summary` (§6), including the `call_id`, `request_id`, `client_name` and key filters. Example questions it answers: "what did agents try most last week", "which calls were rejected with `insufficient_role`", "which tool call, and with what reason, wrote this audit row".
+
 ---
 
 ## 8. Observability
@@ -246,6 +299,7 @@ Refunds and cancellations are **not exposed** as tools, and the agent API key ca
 - Structured JSON logs (one line per request): timestamp, level, request_id, tenant_id, key_id, method, path, status, duration_ms.
 - The MCP server logs each tool call to stderr (stdout is reserved for the MCP protocol): tool name, arguments (with secrets removed), duration, result status.
 - Audit log rows for every write (see §4).
+- MCP usage log rows for every tool call (see §7.1). Request log lines and audit rows carry `mcp_call_id` when the request came from a tool call.
 
 ---
 
@@ -253,7 +307,7 @@ Refunds and cancellations are **not exposed** as tools, and the agent API key ca
 
 `scripts/seed.py` (idempotent: safe to run repeatedly):
 - Tenants: `acme`, `globex`
-- API keys per tenant: one admin, one viewer, one agent. Print the raw keys once and write them to `.env.local` (git-ignored) for local use.
+- API keys per tenant: one admin, one viewer, one agent, and a second agent key named `agent-debug` for debugging (§7.1). Print the raw keys once and write them to `.env.local` (git-ignored) for local use. `ORDER_OPS_API_KEY` is acme's agent key (used by Claude Code); `ORDER_OPS_DEBUG_API_KEY` is acme's `agent-debug` key.
 - ~10 customers and ~50 orders per tenant with mixed statuses and sync states
 - ERP records that match most orders, plus deliberate mismatches: 2 missing in ERP, 2 amount mismatches, 1 status mismatch, 1 missing in app
 
@@ -272,6 +326,17 @@ Must-have tests:
 - **Reconciliation:** the seeded mismatch types are all detected exactly.
 - **Audit:** writes create audit rows with before/after.
 - **MCP tools:** test tools against the real FastAPI app (e.g. httpx `ASGITransport` or a running test server). Cover: list truncation, `change_order_status` preview vs confirm, error messages on 403/404/409, no retry on 4xx, retry on 5xx.
+- **Usage log:**
+  - a successful call, a preview, a 403, a 404 and a 5xx each produce one row with the right `outcome`, `http_status` and `error_code`;
+  - a confirmed `change_order_status` row lists two distinct `request_ids` (read, then write), and its `call_id` equals the `mcp_call_id` of the audit row it wrote; a retried request appears once per attempt;
+  - an invalid `X-MCP-Call-ID` is ignored; requests without it leave `mcp_call_id` null;
+  - secrets in arguments are redacted; oversized `arguments` and `reason` are truncated;
+  - recording failure (API down or 500) does not change the tool result;
+  - repeat `POST` with the same `call_id` → one row;
+  - only the agent role can record, only admin can read (403 otherwise), and tenants only see their own rows (cross-tenant `key_id` filter returns nothing);
+  - the `call_id`, `request_id`, `client_name`, `key_id` and `exclude_key_id` filters find the right rows, in the list and in the summary;
+  - the seed creates an `agent-debug` key per tenant with the `agent` role and writes `ORDER_OPS_DEBUG_API_KEY`;
+  - the summary counts are exact for seeded rows.
 
 ---
 
@@ -284,7 +349,7 @@ Must-have tests:
 - `make run` — start the API with reload on port 8000
 - `make test` — run tests with coverage
 - `make lint` — ruff + mypy
-- `make mcp-inspect` — open the MCP Inspector against the server
+- `make mcp-inspect` — open the MCP Inspector against the server, using `ORDER_OPS_DEBUG_API_KEY` from `.env.local` as the server's `ORDER_OPS_API_KEY` (fails with a clear message if it is missing)
 
 README must include: what the project shows, the architecture diagram, setup steps, example `curl` calls, how to connect the MCP server to Claude Code, example prompts, design decisions and trade-offs, and security notes.
 
@@ -332,9 +397,13 @@ API client with timeouts/retries, tools, resources, optional prompt, stderr logg
 **Phase 6 — Polish**
 README with diagram, design decisions, security notes; coverage ≥ 85%; final cleanup.
 
+**Phase 7 — MCP usage log**
+`McpToolCall` model, migration (new table plus `audit_logs.mcp_call_id`), `X-MCP-Call-ID` handling in the API, `POST`/`GET`/summary endpoints, optional `reason` on every tool, recording middleware that sends `call_id` and collects `request_ids`, `agent-debug` seed key and `make mcp-inspect` using it, README section (what is recorded, what is not, debug vs real traffic, privacy).
+*Accept:* usage-log tests (§10) pass; coverage stays ≥ 85%; with the API running, a preview, a confirmed change and a refund attempt in the MCP Inspector produce three rows visible via `GET /mcp/tool-calls`; the confirmed change's row lists two request IDs and its `call_id` matches its audit row's `mcp_call_id`; those rows carry the `agent-debug` key, while calls from Claude Code carry the regular agent key, and `exclude_key_id` leaves the debug rows out of the summary.
+
 ---
 
 ## 13. Out of scope
 
-No frontend, no real Shopify/NetSuite connection, no user passwords or OAuth, no message queue, no deployment to cloud (Docker Compose locally is enough).
+No frontend, no real Shopify/NetSuite connection, no user passwords or OAuth, no message queue, no deployment to cloud (Docker Compose locally is enough). No capture of users' prompts or conversations (the MCP server cannot see them; see §7.1), and no analytics dashboard for the usage log.
 Possible later extensions: React admin page, an agent endpoint that calls the Claude API, RAG over order notes with pgvector, evals for agent answers.
