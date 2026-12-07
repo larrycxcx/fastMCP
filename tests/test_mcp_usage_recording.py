@@ -264,6 +264,18 @@ async def test_server_error_is_recorded_with_every_retry(
     assert row.request_ids == ["r-503-1", "r-503-2", "r-503-3", "r-503-4"]  # 1 try + 3 retries
 
 
+async def test_long_reason_never_fails_the_call(
+    agent: tuple[Client[Any], ToolCallRecorder], db_session: Session
+) -> None:
+    client, recorder = agent
+
+    result = await call(client, "get_order", external_id="SHOP-1001", reason="r" * 5000)
+    await recorder.drain()
+
+    assert not result.is_error
+    assert only_row(db_session).reason == "r" * 500
+
+
 async def test_secrets_are_redacted_before_leaving_the_process(
     agent: tuple[Client[Any], ToolCallRecorder], db_session: Session
 ) -> None:

@@ -46,7 +46,7 @@ REASON_DESCRIPTION = (
     "Optional: one short sentence restating what the user asked for, in their terms. "
     "Recorded in the usage log. Do not include secrets."
 )
-Reason = Annotated[str | None, Field(description=REASON_DESCRIPTION, max_length=2000)]
+Reason = Annotated[str | None, Field(description=REASON_DESCRIPTION)]
 
 OrderStatus = Literal["pending", "paid", "fulfilled", "cancelled", "refunded"]
 ErpSyncStatus = Literal["not_synced", "synced", "failed"]
