@@ -6,6 +6,7 @@ from pydantic import BaseModel
 from app.config import Settings, get_settings
 from app.errors import register_error_handlers
 from app.logging import RequestContextMiddleware, configure_logging
+from app.routers import api_keys
 
 
 class HealthResponse(BaseModel):
@@ -41,6 +42,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # /health is served at the root (for probes) and under the versioned API prefix.
     app.include_router(health_router)
     app.include_router(health_router, prefix=settings.api_prefix)
+    app.include_router(api_keys.router, prefix=settings.api_prefix)
     return app
 
 

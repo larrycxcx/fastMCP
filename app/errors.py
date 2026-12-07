@@ -9,7 +9,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from app.logging import request_id_var
+from app.logging import get_request_context
 
 _HTTP_CODES: dict[int, str] = {
     400: "bad_request",
@@ -24,11 +24,18 @@ _HTTP_CODES: dict[int, str] = {
 class AppError(Exception):
     """An expected, client-facing error with an HTTP status and a stable error code."""
 
-    def __init__(self, status_code: int, code: str, message: str) -> None:
+    def __init__(
+        self,
+        status_code: int,
+        code: str,
+        message: str,
+        headers: Mapping[str, str] | None = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.code = code
         self.message = message
+        self.headers = headers
 
 
 def error_response(
@@ -42,7 +49,7 @@ def error_response(
     body: dict[str, Any] = {
         "code": code,
         "message": message,
-        "request_id": request_id_var.get(),
+        "request_id": get_request_context().request_id,
     }
     if details is not None:
         body["details"] = jsonable_encoder(details)
@@ -54,7 +61,7 @@ def error_response(
 async def _handle_app_error(_: Request, exc: Exception) -> JSONResponse:
     if not isinstance(exc, AppError):  # pragma: no cover - registered per type
         raise exc
-    return error_response(exc.status_code, exc.code, exc.message)
+    return error_response(exc.status_code, exc.code, exc.message, headers=exc.headers)
 
 
 async def _handle_http_exception(_: Request, exc: Exception) -> JSONResponse:

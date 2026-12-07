@@ -1,8 +1,13 @@
 """Structured JSON logging and request-ID handling.
 
 Every HTTP request gets a request ID (taken from a safe ``X-Request-ID`` header or generated),
-which is stored in a context variable, echoed back in the response header and written on
-every log line. One summary line is logged per request.
+which is echoed back in the response header and written on every log line. One summary line
+is logged per request.
+
+Per-request fields live in a mutable :class:`RequestContext` held by a context variable. It is
+mutable on purpose: FastAPI runs sync dependencies in a worker thread with a *copy* of the
+context, so re-setting a context variable there would be lost, while mutating the shared object
+(e.g. ``bind_principal``) is visible to the middleware's final log line.
 """
 
 import json
@@ -11,7 +16,8 @@ import re
 import sys
 import time
 import uuid
-from contextvars import ContextVar
+from contextvars import ContextVar, Token
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
@@ -21,9 +27,41 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 REQUEST_ID_HEADER = "X-Request-ID"
 _SAFE_REQUEST_ID = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
-request_id_var: ContextVar[str | None] = ContextVar("request_id", default=None)
-tenant_id_var: ContextVar[str | None] = ContextVar("tenant_id", default=None)
-key_id_var: ContextVar[str | None] = ContextVar("key_id", default=None)
+
+@dataclass
+class RequestContext:
+    """Fields attached to every log line of one request."""
+
+    request_id: str | None = None
+    tenant_id: str | None = None
+    key_id: str | None = None
+
+
+_request_context: ContextVar[RequestContext | None] = ContextVar("request_context", default=None)
+
+
+def get_request_context() -> RequestContext:
+    """Return the current request's context (an empty one outside a request)."""
+    return _request_context.get() or RequestContext()
+
+
+def set_request_context(context: RequestContext) -> Token[RequestContext | None]:
+    """Install ``context`` for the current task; pass the token to ``reset_request_context``."""
+    return _request_context.set(context)
+
+
+def reset_request_context(token: Token[RequestContext | None]) -> None:
+    """Restore the context that was active before ``set_request_context``."""
+    _request_context.reset(token)
+
+
+def bind_principal(tenant_id: str, key_id: str) -> None:
+    """Record the authenticated tenant and key on the current request's log context."""
+    context = _request_context.get()
+    if context is not None:
+        context.tenant_id = tenant_id
+        context.key_id = key_id
+
 
 logger = logging.getLogger("order_ops.request")
 
@@ -32,14 +70,15 @@ class JsonFormatter(logging.Formatter):
     """Format log records as single-line JSON objects."""
 
     def format(self, record: logging.LogRecord) -> str:
+        context = get_request_context()
         payload: dict[str, Any] = {
             "timestamp": datetime.fromtimestamp(record.created, tz=UTC).isoformat(),
             "level": record.levelname,
             "logger": record.name,
             "message": record.getMessage(),
-            "request_id": request_id_var.get(),
-            "tenant_id": tenant_id_var.get(),
-            "key_id": key_id_var.get(),
+            "request_id": context.request_id,
+            "tenant_id": context.tenant_id,
+            "key_id": context.key_id,
         }
         fields = getattr(record, "fields", None)
         if isinstance(fields, dict):
@@ -78,11 +117,7 @@ class RequestContextMiddleware:
             return
 
         request_id = resolve_request_id(Headers(scope=scope).get(REQUEST_ID_HEADER))
-        tokens = (
-            request_id_var.set(request_id),
-            tenant_id_var.set(None),
-            key_id_var.set(None),
-        )
+        token = set_request_context(RequestContext(request_id=request_id))
         status_code = 500
         response_started = False
         start = time.perf_counter()
@@ -117,6 +152,4 @@ class RequestContextMiddleware:
                     }
                 },
             )
-            request_id_var.reset(tokens[0])
-            tenant_id_var.reset(tokens[1])
-            key_id_var.reset(tokens[2])
+            reset_request_context(token)

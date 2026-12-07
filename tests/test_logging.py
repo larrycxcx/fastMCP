@@ -7,7 +7,13 @@ from collections.abc import Iterator
 import pytest
 from fastapi.testclient import TestClient
 
-from app.logging import JsonFormatter, configure_logging, request_id_var
+from app.logging import (
+    JsonFormatter,
+    RequestContext,
+    configure_logging,
+    reset_request_context,
+    set_request_context,
+)
 
 
 @pytest.fixture
@@ -50,7 +56,7 @@ def test_configure_logging_writes_json_to_stderr(
 
 
 def test_formatter_includes_exception_and_context() -> None:
-    token = request_id_var.set("ctx-1")
+    token = set_request_context(RequestContext(request_id="ctx-1", tenant_id="t-1"))
     try:
         try:
             raise ValueError("bad")
@@ -60,8 +66,9 @@ def test_formatter_includes_exception_and_context() -> None:
             )
         payload = json.loads(JsonFormatter().format(record))
     finally:
-        request_id_var.reset(token)
+        reset_request_context(token)
 
     assert payload["request_id"] == "ctx-1"
+    assert payload["tenant_id"] == "t-1"
     assert payload["level"] == "ERROR"
     assert "ValueError: bad" in payload["exc_info"]

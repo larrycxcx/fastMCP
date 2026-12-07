@@ -1,11 +1,13 @@
 # Common developer commands. Requires uv (https://docs.astral.sh/uv/) and Docker.
 UV ?= uv
 
-.PHONY: help install up down run test lint format
+.PHONY: help install up down migrate seed run test lint format
 
 help:
 	@echo "install  - install dependencies into .venv"
 	@echo "up/down  - start/stop PostgreSQL via Docker Compose"
+	@echo "migrate  - apply Alembic migrations"
+	@echo "seed     - load demo tenants and API keys (writes .env.local)"
 	@echo "run      - start the API with reload on port 8000"
 	@echo "test     - run tests with coverage"
 	@echo "lint     - ruff (lint + format check) and mypy"
@@ -19,6 +21,12 @@ up:
 
 down:
 	docker compose down
+
+migrate:
+	$(UV) run alembic upgrade head
+
+seed:
+	$(UV) run python -m scripts.seed
 
 run:
 	$(UV) run uvicorn app.main:app --reload --port 8000
