@@ -7,8 +7,11 @@ printed, and they are merged into ``.env.local`` (git-ignored) for local use.
 Usage: ``python -m scripts.seed`` (or ``make seed``).
 """
 
+import random
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 
 from sqlalchemy import select
@@ -16,15 +19,68 @@ from sqlalchemy.orm import Session
 
 from app.audit import record_audit
 from app.db import get_session_factory
-from app.models import ApiKey, Role, Tenant
+from app.models import ApiKey, ErpSyncStatus, Order, OrderStatus, Role, Tenant
+from app.schemas import CustomerUpsert, OrderItemIn, OrderUpsert
 from app.services.api_keys import issue_api_key
+from app.services.customers import upsert_customer
+from app.services.orders import upsert_order
 
 ENV_LOCAL_PATH = Path(".env.local")
 API_URL = "http://localhost:8000/api/v1"
 
-TENANTS: tuple[tuple[str, str], ...] = (("Acme Inc.", "acme"), ("Globex Corporation", "globex"))
 SEED_ROLES: tuple[Role, ...] = (Role.admin, Role.viewer, Role.agent)
 MCP_TENANT = "acme"  # the agent key the MCP server uses by default
+ORDERS_PER_TENANT = 50
+
+
+@dataclass(frozen=True)
+class TenantSpec:
+    """A demo tenant and how its order numbers look."""
+
+    name: str
+    slug: str
+    order_prefix: str
+    first_order_number: int
+    currency: str
+
+
+TENANTS: tuple[TenantSpec, ...] = (
+    TenantSpec("Acme Inc.", "acme", "SHOP", 1001, "CAD"),
+    TenantSpec("Globex Corporation", "globex", "GLX", 2001, "USD"),
+)
+
+CUSTOMERS: tuple[tuple[str, str | None], ...] = (
+    ("Jane Doe", "jane@example.com"),
+    ("Liam Chen", "liam.chen@example.com"),
+    ("Sofia Rossi", "sofia@example.org"),
+    ("Noah Patel", None),
+    ("Emma Tremblay", "emma.t@example.ca"),
+    ("Lucas Martin", "lucas@example.com"),
+    ("Mia Nguyen", "mia.nguyen@example.net"),
+    ("Oliver Smith", None),
+    ("Ava Garcia", "ava@example.com"),
+    ("Ethan Kim", "ethan.kim@example.org"),
+)
+
+PRODUCTS: tuple[tuple[str, str, str], ...] = (
+    ("TSHIRT-BLK-M", "Black T-shirt, M", "19.99"),
+    ("HOODIE-GRY-L", "Grey hoodie, L", "54.50"),
+    ("MUG-01", "Ceramic mug", "12.00"),
+    ("CAP-NVY", "Navy cap", "24.95"),
+    ("BOTTLE-750", "Steel bottle 750 ml", "29.00"),
+    ("SOCKS-3PK", "Socks, 3-pack", "15.75"),
+    ("TOTE-CNV", "Canvas tote bag", "18.40"),
+    ("STICKER-SET", "Sticker set", "4.99"),
+)
+
+STATUS_WEIGHTS: dict[OrderStatus, int] = {
+    OrderStatus.pending: 10,
+    OrderStatus.paid: 16,
+    OrderStatus.fulfilled: 16,
+    OrderStatus.cancelled: 4,
+    OrderStatus.refunded: 4,
+}
+ERP_STATUSES = frozenset({OrderStatus.paid, OrderStatus.fulfilled, OrderStatus.refunded})
 
 
 @dataclass(frozen=True)
@@ -33,6 +89,15 @@ class NewKey:
 
     env_var: str
     raw_key: str
+
+
+@dataclass
+class SeedResult:
+    """What one seed run created."""
+
+    new_keys: list[NewKey] = field(default_factory=list)
+    customers_created: int = 0
+    orders_created: int = 0
 
 
 def env_var_name(slug: str, role: Role) -> str:
@@ -59,26 +124,93 @@ def get_or_create_tenant(db: Session, name: str, slug: str) -> Tenant:
     return tenant
 
 
-def seed(db: Session) -> list[NewKey]:
-    """Create missing tenants and keys; return the keys created in this run. Does not commit."""
+def seed_keys(db: Session, tenant: Tenant) -> list[NewKey]:
+    """Create the tenant's missing admin/viewer/agent keys."""
     created: list[NewKey] = []
-    for name, slug in TENANTS:
-        tenant = get_or_create_tenant(db, name, slug)
-        for role in SEED_ROLES:
-            key_name = f"{slug}-{role.value}"
-            exists = db.scalar(
-                select(ApiKey.id).where(
-                    ApiKey.tenant_id == tenant.id,
-                    ApiKey.name == key_name,
-                    ApiKey.is_active.is_(True),
-                )
+    for role in SEED_ROLES:
+        key_name = f"{tenant.slug}-{role.value}"
+        exists = db.scalar(
+            select(ApiKey.id).where(
+                ApiKey.tenant_id == tenant.id,
+                ApiKey.name == key_name,
+                ApiKey.is_active.is_(True),
             )
-            if exists is None:
-                issued = issue_api_key(
-                    db, tenant_id=tenant.id, name=key_name, role=role, actor=None
-                )
-                created.append(NewKey(env_var_name(slug, role), issued.raw_key))
+        )
+        if exists is None:
+            issued = issue_api_key(db, tenant_id=tenant.id, name=key_name, role=role, actor=None)
+            created.append(NewKey(env_var_name(tenant.slug, role), issued.raw_key))
     return created
+
+
+def seed_customers(db: Session, tenant: Tenant) -> int:
+    """Upsert ``CUST-001`` ... ``CUST-010``; return how many were created."""
+    created = 0
+    for number, (name, email) in enumerate(CUSTOMERS, start=1):
+        result = upsert_customer(
+            db, None, tenant.id, f"CUST-{number:03d}", CustomerUpsert(name=name, email=email)
+        )
+        created += result.created
+    return created
+
+
+def seed_orders(db: Session, tenant: Tenant, spec: TenantSpec) -> int:
+    """Create the tenant's missing demo orders; return how many were created.
+
+    The first order (e.g. ``SHOP-1001``) is always paid and not yet synced, so the SPEC's
+    example prompts have something to act on.
+    """
+    rng = random.Random(f"order-ops-{spec.slug}")  # noqa: S311 - demo data, not security
+    now = datetime.now(UTC)
+    created = 0
+    for index in range(ORDERS_PER_TENANT):
+        number = spec.first_order_number + index
+        # Draw every random value before deciding to skip, so the data never shifts.
+        customer_ext = f"CUST-{rng.randint(1, len(CUSTOMERS)):03d}"
+        products = rng.sample(PRODUCTS, rng.randint(1, 3))
+        quantities = [rng.randint(1, 4) for _ in products]
+        status = rng.choices(list(STATUS_WEIGHTS), weights=list(STATUS_WEIGHTS.values()))[0]
+        sync_roll = rng.random()
+        age = timedelta(days=ORDERS_PER_TENANT - index, hours=rng.randint(0, 23))
+        if index == 0:
+            status, sync_roll = OrderStatus.paid, 1.0
+
+        external_id = f"{spec.order_prefix}-{number}"
+        if db.scalar(
+            select(Order.id).where(Order.tenant_id == tenant.id, Order.external_id == external_id)
+        ):
+            continue
+        items = [
+            OrderItemIn(sku=sku, description=desc, quantity=qty, unit_price=Decimal(price))
+            for (sku, desc, price), qty in zip(products, quantities, strict=True)
+        ]
+        body = OrderUpsert(
+            customer_external_id=customer_ext,
+            currency=spec.currency,
+            items=items,
+            status=status,
+            source="shopify",
+        )
+        order = upsert_order(db, None, tenant.id, external_id, body).order
+        order.created_at = now - age
+        if status in ERP_STATUSES and sync_roll < 0.8:
+            synced = sync_roll < 0.7
+            order.erp_sync_status = ErpSyncStatus.synced if synced else ErpSyncStatus.failed
+            order.erp_reference = f"INV-{number + 8000}" if synced else None
+        created += 1
+    db.commit()
+    return created
+
+
+def seed(db: Session) -> SeedResult:
+    """Create everything that is missing. Commits as it goes (each step is idempotent)."""
+    result = SeedResult()
+    for spec in TENANTS:
+        tenant = get_or_create_tenant(db, spec.name, spec.slug)
+        result.new_keys += seed_keys(db, tenant)
+        db.commit()
+        result.customers_created += seed_customers(db, tenant)
+        result.orders_created += seed_orders(db, tenant, spec)
+    return result
 
 
 def write_env_local(path: Path, new_keys: list[NewKey]) -> None:
@@ -101,18 +233,18 @@ def write_env_local(path: Path, new_keys: list[NewKey]) -> None:
 
 
 def main() -> int:
-    """Seed the configured database and report new keys."""
+    """Seed the configured database and report what was created."""
     with get_session_factory()() as db:
-        new_keys = seed(db)
-        db.commit()
+        result = seed(db)
 
-    if not new_keys:
-        print("Seed data already present; no new API keys created.")
+    print(f"Customers created: {result.customers_created}, orders created: {result.orders_created}")
+    if not result.new_keys:
+        print("API keys already present; no new keys created.")
         return 0
 
-    write_env_local(ENV_LOCAL_PATH, new_keys)
+    write_env_local(ENV_LOCAL_PATH, result.new_keys)
     print("Created API keys (shown once; also written to .env.local):")
-    for key in new_keys:
+    for key in result.new_keys:
         print(f"  {key.env_var}={key.raw_key}")
     return 0
 

@@ -171,7 +171,8 @@ class Order(TimestampedBase):
     items: Mapped[list["OrderItem"]] = relationship(
         back_populates="order",
         cascade="all, delete-orphan",
-        order_by="OrderItem.created_at",
+        # Items are replaced as a set, so they share created_at; sort for a stable output.
+        order_by=lambda: (OrderItem.sku, OrderItem.id),
     )
 
 
@@ -208,8 +209,9 @@ class AuditLog(TimestampedBase):
     entity_type: Mapped[str] = mapped_column(String(64))
     entity_id: Mapped[uuid.UUID | None]
     request_id: Mapped[str | None] = mapped_column(String(128))
-    before: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
-    after: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    # none_as_null: a missing snapshot is SQL NULL, not the JSON value null.
+    before: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    after: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
 
 
 class ErpRecord(TimestampedBase):

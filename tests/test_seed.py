@@ -5,31 +5,71 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.auth import hash_api_key
-from app.models import ApiKey, AuditLog, Role, Tenant
+from app.models import ApiKey, AuditLog, Customer, ErpSyncStatus, Order, OrderStatus, Role, Tenant
 from scripts import seed as seed_module
 from scripts.seed import NewKey, env_var_name, seed, write_env_local
 
 
-def test_seed_creates_tenants_and_keys_once(db_session: Session) -> None:
+def test_seed_creates_everything_once(db_session: Session) -> None:
     first = seed(db_session)
     second = seed(db_session)
 
-    assert {key.env_var for key in first} == {
+    assert {key.env_var for key in first.new_keys} == {
         f"{slug}_{role}_API_KEY"
         for slug in ("ACME", "GLOBEX")
         for role in ("ADMIN", "VIEWER", "AGENT")
     }
-    assert second == []
-    assert db_session.scalar(select(func.count()).select_from(Tenant)) == 2
-    assert db_session.scalar(select(func.count()).select_from(ApiKey)) == 6
-    for key in first:
+    assert (first.customers_created, first.orders_created) == (20, 100)
+    assert (second.new_keys, second.customers_created, second.orders_created) == ([], 0, 0)
+
+    def count(model: type) -> int:
+        return db_session.scalar(select(func.count()).select_from(model)) or 0
+
+    assert (count(Tenant), count(ApiKey), count(Customer), count(Order)) == (2, 6, 20, 100)
+    for key in first.new_keys:
         stored = db_session.scalar(
             select(ApiKey).where(ApiKey.key_hash == hash_api_key(key.raw_key))
         )
         assert stored is not None and stored.is_active
-    audit_actions = db_session.scalars(select(AuditLog.action)).all()
-    assert audit_actions.count("tenant.create") == 2
-    assert audit_actions.count("api_key.create") == 6
+    actions = db_session.scalars(select(AuditLog.action)).all()
+    assert actions.count("tenant.create") == 2
+    assert actions.count("api_key.create") == 6
+    assert actions.count("customer.upsert") == 20
+    assert actions.count("order.upsert") == 100
+
+
+def test_seeded_orders_are_varied_and_consistent(db_session: Session) -> None:
+    seed(db_session)
+    acme = db_session.scalars(select(Tenant).where(Tenant.slug == "acme")).one()
+    orders = db_session.scalars(select(Order).where(Order.tenant_id == acme.id)).all()
+
+    assert {o.status for o in orders} == set(OrderStatus)
+    assert {o.erp_sync_status for o in orders} == set(ErpSyncStatus)
+    assert {o.external_id for o in orders} == {f"SHOP-{n}" for n in range(1001, 1051)}
+    assert all(o.currency == "CAD" and o.source == "shopify" for o in orders)
+    for order in orders:
+        assert order.total_amount == sum(i.quantity * i.unit_price for i in order.items)
+        assert (order.erp_reference is not None) == (order.erp_sync_status == ErpSyncStatus.synced)
+        if order.status in (OrderStatus.pending, OrderStatus.cancelled):
+            assert order.erp_sync_status == ErpSyncStatus.not_synced
+    created = sorted(o.created_at for o in orders)
+    assert created[0] < created[-1]  # spread over time, not one timestamp
+
+    first = next(o for o in orders if o.external_id == "SHOP-1001")
+    assert first.status == OrderStatus.paid
+    assert first.erp_sync_status == ErpSyncStatus.not_synced
+
+
+def test_seed_does_not_overwrite_later_changes(db_session: Session) -> None:
+    seed(db_session)
+    order = db_session.scalars(select(Order).where(Order.external_id == "SHOP-1001")).one()
+    order.status = OrderStatus.fulfilled
+    db_session.flush()
+
+    seed(db_session)
+
+    db_session.refresh(order)
+    assert order.status == OrderStatus.fulfilled
 
 
 def test_seed_recreates_a_deactivated_key(db_session: Session) -> None:
@@ -38,7 +78,7 @@ def test_seed_recreates_a_deactivated_key(db_session: Session) -> None:
     key.is_active = False
     db_session.flush()
 
-    created = seed(db_session)
+    created = seed(db_session).new_keys
 
     assert [k.env_var for k in created] == [env_var_name("acme", Role.agent)]
 
@@ -90,5 +130,7 @@ def test_main_prints_new_keys_then_nothing(
     second_output = capsys.readouterr().out
 
     assert first_output.count("_API_KEY=oo_") == 6
+    assert "Customers created: 20, orders created: 100" in first_output
     assert env_path.exists()
-    assert "no new API keys" in second_output
+    assert "no new keys" in second_output
+    assert "Customers created: 0, orders created: 0" in second_output

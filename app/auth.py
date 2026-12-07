@@ -106,3 +106,6 @@ def require_roles(*roles: Role) -> Callable[[Principal], Principal]:
 
 CurrentPrincipal = Annotated[Principal, Depends(get_principal)]
 AdminPrincipal = Annotated[Principal, Depends(require_roles(Role.admin))]
+WriterPrincipal = Annotated[
+    Principal, Depends(require_roles(Role.admin, Role.operator, Role.agent))
+]
