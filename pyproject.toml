@@ -12,6 +12,7 @@ dependencies = [
     "sqlalchemy>=2.0.36",
     "psycopg[binary]>=3.2",
     "alembic>=1.14",
+    "fastmcp>=2.12",
 ]
 
 [dependency-groups]
@@ -41,7 +42,7 @@ select = ["E", "F", "W", "I", "B", "UP", "N", "SIM", "S", "RUF"]
 python_version = "3.12"
 strict = true
 plugins = ["pydantic.mypy"]
-files = ["app", "scripts"]
+files = ["app", "mcp_server", "scripts"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -55,5 +56,5 @@ markers = [
 ]
 
 [tool.coverage.run]
-source = ["app"]
+source = ["app", "mcp_server"]
 branch = true

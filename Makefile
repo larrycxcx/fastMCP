@@ -1,7 +1,7 @@
 # Common developer commands. Requires uv (https://docs.astral.sh/uv/) and Docker.
 UV ?= uv
 
-.PHONY: help install up down migrate seed run test lint format
+.PHONY: help install up down migrate seed run test lint format mcp-inspect
 
 help:
 	@echo "install  - install dependencies into .venv"
@@ -12,6 +12,7 @@ help:
 	@echo "test     - run tests with coverage"
 	@echo "lint     - ruff (lint + format check) and mypy"
 	@echo "format   - apply ruff fixes and formatting"
+	@echo "mcp-inspect - open the MCP Inspector against the MCP server (needs Node.js)"
 
 install:
 	$(UV) sync
@@ -42,3 +43,8 @@ lint:
 format:
 	$(UV) run ruff check --fix .
 	$(UV) run ruff format .
+
+# Starts the MCP server over stdio inside the MCP Inspector. The server reads
+# ORDER_OPS_API_URL / ORDER_OPS_API_KEY from the environment or from .env.local.
+mcp-inspect:
+	npx -y @modelcontextprotocol/inspector $(UV) run python -m mcp_server.server
