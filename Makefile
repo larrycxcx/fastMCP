@@ -1,0 +1,36 @@
+# Common developer commands. Requires uv (https://docs.astral.sh/uv/) and Docker.
+UV ?= uv
+
+.PHONY: help install up down run test lint format
+
+help:
+	@echo "install  - install dependencies into .venv"
+	@echo "up/down  - start/stop PostgreSQL via Docker Compose"
+	@echo "run      - start the API with reload on port 8000"
+	@echo "test     - run tests with coverage"
+	@echo "lint     - ruff (lint + format check) and mypy"
+	@echo "format   - apply ruff fixes and formatting"
+
+install:
+	$(UV) sync
+
+up:
+	docker compose up -d --wait db
+
+down:
+	docker compose down
+
+run:
+	$(UV) run uvicorn app.main:app --reload --port 8000
+
+test:
+	$(UV) run pytest --cov --cov-report=term-missing
+
+lint:
+	$(UV) run ruff check .
+	$(UV) run ruff format --check .
+	$(UV) run mypy
+
+format:
+	$(UV) run ruff check --fix .
+	$(UV) run ruff format .
