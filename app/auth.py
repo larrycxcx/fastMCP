@@ -109,3 +109,4 @@ AdminPrincipal = Annotated[Principal, Depends(require_roles(Role.admin))]
 WriterPrincipal = Annotated[
     Principal, Depends(require_roles(Role.admin, Role.operator, Role.agent))
 ]
+AgentPrincipal = Annotated[Principal, Depends(require_roles(Role.agent))]

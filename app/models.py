@@ -27,7 +27,7 @@ from sqlalchemy import (
     func,
     text,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 NAMING_CONVENTION = {
@@ -66,6 +66,14 @@ class OrderStatus(enum.StrEnum):
     fulfilled = "fulfilled"
     cancelled = "cancelled"
     refunded = "refunded"
+
+
+class McpOutcome(enum.StrEnum):
+    """How an MCP tool call ended (SPEC §7.1)."""
+
+    ok = "ok"
+    rejected = "rejected"  # 4xx from the API or invalid tool input
+    error = "error"  # 5xx, network failure or unexpected exception
 
 
 class ErpSyncStatus(enum.StrEnum):
@@ -209,6 +217,8 @@ class AuditLog(TimestampedBase):
     entity_type: Mapped[str] = mapped_column(String(64))
     entity_id: Mapped[uuid.UUID | None]
     request_id: Mapped[str | None] = mapped_column(String(128))
+    # Set when the write came from an MCP tool call (X-MCP-Call-ID).
+    mcp_call_id: Mapped[str | None] = mapped_column(String(128))
     # none_as_null: a missing snapshot is SQL NULL, not the JSON value null.
     before: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
     after: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
@@ -230,3 +240,30 @@ class ErpRecord(TimestampedBase):
     amount: Mapped[Decimal]
     currency: Mapped[str] = mapped_column(String(3))
     status: Mapped[str] = mapped_column(String(20))
+
+
+class McpToolCall(TimestampedBase):
+    """Usage log: one row per MCP tool call (SPEC §7.1). Append-only, not audited."""
+
+    __tablename__ = "mcp_tool_calls"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "call_id"),
+        CheckConstraint("duration_ms >= 0", name="duration_ms_non_negative"),
+        Index("ix_mcp_tool_calls_tenant_id_created_at", "tenant_id", "created_at"),
+        Index("ix_mcp_tool_calls_tenant_id_tool_created_at", "tenant_id", "tool", "created_at"),
+    )
+
+    tenant_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("tenants.id"))
+    key_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("api_keys.id"))
+    call_id: Mapped[str] = mapped_column(String(128))
+    # X-Request-ID of every API request the call made, in order (retries included).
+    request_ids: Mapped[list[str]] = mapped_column(ARRAY(String(128)))
+    tool: Mapped[str] = mapped_column(String(64))
+    arguments: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    reason: Mapped[str | None] = mapped_column(String(500))
+    outcome: Mapped[McpOutcome] = mapped_column(_str_enum(McpOutcome, "mcp_outcome"))
+    http_status: Mapped[int | None]
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    duration_ms: Mapped[int]
+    client_name: Mapped[str | None] = mapped_column(String(100))
+    client_version: Mapped[str | None] = mapped_column(String(50))

@@ -57,6 +57,7 @@ def record_audit(
         entity_type=entity_type,
         entity_id=entity_id,
         request_id=get_request_context().request_id,
+        mcp_call_id=get_request_context().mcp_call_id,
         before=to_json_snapshot(before),
         after=to_json_snapshot(after),
     )

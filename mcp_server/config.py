@@ -14,7 +14,7 @@ ENV_LOCAL = Path(__file__).resolve().parent.parent / ".env.local"
 
 
 class McpSettings(BaseSettings):
-    """Where the API is and which (agent-role) key to use."""
+    """Where the API is, which (agent-role) keys to use, and whether to record usage."""
 
     model_config = SettingsConfigDict(
         env_prefix="ORDER_OPS_",
@@ -25,6 +25,10 @@ class McpSettings(BaseSettings):
 
     api_url: str = Field(default="http://localhost:8000/api/v1")
     api_key: SecretStr
+    # A second agent key for debugging sessions (MCP Inspector), used with --debug-key.
+    debug_api_key: SecretStr | None = None
+    # ORDER_OPS_MCP_USAGE_LOG: record every tool call in the API's usage log (SPEC §7.1).
+    mcp_usage_log: bool = True
 
 
 @lru_cache

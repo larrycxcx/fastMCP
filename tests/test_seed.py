@@ -28,7 +28,7 @@ def test_seed_creates_everything_once(db_session: Session) -> None:
     assert {key.env_var for key in first.new_keys} == {
         f"{slug}_{role}_API_KEY"
         for slug in ("ACME", "GLOBEX")
-        for role in ("ADMIN", "VIEWER", "AGENT")
+        for role in ("ADMIN", "VIEWER", "AGENT", "AGENT_DEBUG")
     }
     assert (first.customers_created, first.orders_created) == (20, 100)
     assert first.erp_records_created > 0
@@ -42,7 +42,7 @@ def test_seed_creates_everything_once(db_session: Session) -> None:
     def count(model: type) -> int:
         return db_session.scalar(select(func.count()).select_from(model)) or 0
 
-    assert (count(Tenant), count(ApiKey), count(Customer), count(Order)) == (2, 6, 20, 100)
+    assert (count(Tenant), count(ApiKey), count(Customer), count(Order)) == (2, 8, 20, 100)
     for key in first.new_keys:
         stored = db_session.scalar(
             select(ApiKey).where(ApiKey.key_hash == hash_api_key(key.raw_key))
@@ -50,7 +50,7 @@ def test_seed_creates_everything_once(db_session: Session) -> None:
         assert stored is not None and stored.is_active
     actions = db_session.scalars(select(AuditLog.action)).all()
     assert actions.count("tenant.create") == 2
-    assert actions.count("api_key.create") == 6
+    assert actions.count("api_key.create") == 8
     assert actions.count("customer.upsert") == 20
     assert actions.count("order.upsert") == 100
 
@@ -122,6 +122,34 @@ def test_write_env_local_creates_file(tmp_path: Path) -> None:
     assert "ORDER_OPS_API_URL=http://localhost:8000/api/v1\n" in content
 
 
+def test_seed_creates_an_agent_debug_key_per_tenant(db_session: Session) -> None:
+    seed(db_session)
+
+    debug_keys = db_session.scalars(
+        select(ApiKey).where(ApiKey.name.like("%-agent-debug")).order_by(ApiKey.name)
+    ).all()
+
+    assert [k.name for k in debug_keys] == ["acme-agent-debug", "globex-agent-debug"]
+    assert {k.role for k in debug_keys} == {Role.agent}
+
+
+def test_write_env_local_sets_the_debug_key(tmp_path: Path) -> None:
+    path = tmp_path / ".env.local"
+
+    write_env_local(
+        path,
+        [
+            NewKey("ACME_AGENT_API_KEY", "oo_a_1"),
+            NewKey("ACME_AGENT_DEBUG_API_KEY", "oo_d_2"),
+            NewKey("GLOBEX_AGENT_DEBUG_API_KEY", "oo_g_3"),
+        ],
+    )
+
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert "ORDER_OPS_API_KEY=oo_a_1" in lines
+    assert "ORDER_OPS_DEBUG_API_KEY=oo_d_2" in lines
+
+
 def test_write_env_local_merges_existing(tmp_path: Path) -> None:
     path = tmp_path / ".env.local"
     path.write_text(
@@ -154,7 +182,7 @@ def test_main_prints_new_keys_then_nothing(
     assert seed_module.main() == 0
     second_output = capsys.readouterr().out
 
-    assert first_output.count("_API_KEY=oo_") == 6
+    assert first_output.count("_API_KEY=oo_") == 8
     assert "Customers created: 20, orders created: 100, ERP records" in first_output
     assert env_path.exists()
     assert "no new keys" in second_output

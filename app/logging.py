@@ -25,6 +25,7 @@ from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 REQUEST_ID_HEADER = "X-Request-ID"
+MCP_CALL_ID_HEADER = "X-MCP-Call-ID"
 _SAFE_REQUEST_ID = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
 
@@ -35,6 +36,7 @@ class RequestContext:
     request_id: str | None = None
     tenant_id: str | None = None
     key_id: str | None = None
+    mcp_call_id: str | None = None
 
 
 _request_context: ContextVar[RequestContext | None] = ContextVar("request_context", default=None)
@@ -80,6 +82,8 @@ class JsonFormatter(logging.Formatter):
             "tenant_id": context.tenant_id,
             "key_id": context.key_id,
         }
+        if context.mcp_call_id is not None:
+            payload["mcp_call_id"] = context.mcp_call_id
         fields = getattr(record, "fields", None)
         if isinstance(fields, dict):
             payload.update(fields)
@@ -105,6 +109,13 @@ def resolve_request_id(incoming: str | None) -> str:
     return uuid.uuid4().hex
 
 
+def resolve_mcp_call_id(incoming: str | None) -> str | None:
+    """Return ``incoming`` if it is a safe ID, otherwise ``None`` (the header is ignored)."""
+    if incoming and _SAFE_REQUEST_ID.fullmatch(incoming):
+        return incoming
+    return None
+
+
 class RequestContextMiddleware:
     """ASGI middleware: request ID, one access-log line per request, last-resort 500 handler."""
 
@@ -116,8 +127,10 @@ class RequestContextMiddleware:
             await self.app(scope, receive, send)
             return
 
-        request_id = resolve_request_id(Headers(scope=scope).get(REQUEST_ID_HEADER))
-        token = set_request_context(RequestContext(request_id=request_id))
+        headers = Headers(scope=scope)
+        request_id = resolve_request_id(headers.get(REQUEST_ID_HEADER))
+        mcp_call_id = resolve_mcp_call_id(headers.get(MCP_CALL_ID_HEADER))
+        token = set_request_context(RequestContext(request_id=request_id, mcp_call_id=mcp_call_id))
         status_code = 500
         response_started = False
         start = time.perf_counter()

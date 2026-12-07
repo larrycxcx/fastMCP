@@ -39,8 +39,16 @@ from app.services.reconciliation import expected_erp_status
 ENV_LOCAL_PATH = Path(".env.local")
 API_URL = "http://localhost:8000/api/v1"
 
-SEED_ROLES: tuple[Role, ...] = (Role.admin, Role.viewer, Role.agent)
-MCP_TENANT = "acme"  # the agent key the MCP server uses by default
+# (key kind, role). The key is named "<slug>-<kind>"; agent-debug is a second agent key for
+# debugging sessions (MCP Inspector), so their traffic can be told apart (SPEC §7.1).
+SEED_KEYS: tuple[tuple[str, Role], ...] = (
+    ("admin", Role.admin),
+    ("viewer", Role.viewer),
+    ("agent", Role.agent),
+    ("agent-debug", Role.agent),
+)
+DEBUG_KEY_KIND = "agent-debug"
+MCP_TENANT = "acme"  # whose agent keys the MCP server uses by default
 ORDERS_PER_TENANT = 50
 
 
@@ -124,9 +132,13 @@ class SeedResult:
     erp_records_created: int = 0
 
 
-def env_var_name(slug: str, role: Role) -> str:
-    """Name of the ``.env.local`` variable for a seeded key, e.g. ``ACME_AGENT_API_KEY``."""
-    return f"{slug.upper()}_{role.value.upper()}_API_KEY"
+def env_var_name(slug: str, kind: str) -> str:
+    """``.env.local`` variable for a seeded key, e.g. ``ACME_AGENT_API_KEY``.
+
+    ``kind`` is a key kind from ``SEED_KEYS`` (a ``Role`` works too): ``agent-debug`` gives
+    ``ACME_AGENT_DEBUG_API_KEY``.
+    """
+    return f"{slug.upper()}_{kind.upper().replace('-', '_')}_API_KEY"
 
 
 def get_or_create_tenant(db: Session, name: str, slug: str) -> Tenant:
@@ -149,10 +161,10 @@ def get_or_create_tenant(db: Session, name: str, slug: str) -> Tenant:
 
 
 def seed_keys(db: Session, tenant: Tenant) -> list[NewKey]:
-    """Create the tenant's missing admin/viewer/agent keys."""
+    """Create the tenant's missing admin, viewer, agent and agent-debug keys."""
     created: list[NewKey] = []
-    for role in SEED_ROLES:
-        key_name = f"{tenant.slug}-{role.value}"
+    for kind, role in SEED_KEYS:
+        key_name = f"{tenant.slug}-{kind}"
         exists = db.scalar(
             select(ApiKey.id).where(
                 ApiKey.tenant_id == tenant.id,
@@ -162,7 +174,7 @@ def seed_keys(db: Session, tenant: Tenant) -> list[NewKey]:
         )
         if exists is None:
             issued = issue_api_key(db, tenant_id=tenant.id, name=key_name, role=role, actor=None)
-            created.append(NewKey(env_var_name(tenant.slug, role), issued.raw_key))
+            created.append(NewKey(env_var_name(tenant.slug, kind), issued.raw_key))
     return created
 
 
@@ -301,6 +313,9 @@ def write_env_local(path: Path, new_keys: list[NewKey]) -> None:
     mcp_var = env_var_name(MCP_TENANT, Role.agent)
     if mcp_var in updates:
         updates["ORDER_OPS_API_KEY"] = updates[mcp_var]
+    debug_var = env_var_name(MCP_TENANT, DEBUG_KEY_KIND)
+    if debug_var in updates:
+        updates["ORDER_OPS_DEBUG_API_KEY"] = updates[debug_var]
     if "ORDER_OPS_API_URL" not in existing:
         updates["ORDER_OPS_API_URL"] = API_URL
 

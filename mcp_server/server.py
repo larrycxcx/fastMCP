@@ -5,30 +5,48 @@ agent-role key, so all business rules and access control stay in the API. The se
 touches the database. Tool results are data; free text in them (such as item descriptions) is
 returned as is and never interpreted.
 
+Every tool call is also recorded in the API's usage log (SPEC §7.1) by
+:class:`ToolCallRecorder`, in the background and on a best-effort basis.
+
 Run with ``python -m mcp_server.server`` (needs ``ORDER_OPS_API_URL`` and
-``ORDER_OPS_API_KEY``, or a ``.env.local`` from ``make seed``).
+``ORDER_OPS_API_KEY``, or a ``.env.local`` from ``make seed``). ``--debug-key`` uses
+``ORDER_OPS_DEBUG_API_KEY`` instead, so debugging sessions can be told apart from real use.
 """
 
+import argparse
+import asyncio
 import logging
 import sys
 import time
+import uuid
 from collections import Counter
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from decimal import Decimal
 from typing import Annotated, Any, Literal
 
 from fastmcp import FastMCP
+from fastmcp.exceptions import NotFoundError
+from fastmcp.exceptions import ValidationError as ToolInputError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.base import ToolResult
 from mcp import types as mt
 from pydantic import BaseModel, Field, ValidationError
 
-from mcp_server.api_client import ApiError, Json, OrderOpsClient
+from mcp_server.api_client import ApiError, CallTrace, Json, OrderOpsClient, trace_call
 from mcp_server.config import get_settings
 from mcp_server.logs import configure_logging, logger, redact
 
+DRAIN_TIMEOUT_SECONDS = 3.0
 DEFAULT_LIMIT = 20
 MAX_LIMIT = 100
 MAX_MISMATCHES = 20
+
+REASON_DESCRIPTION = (
+    "Optional: one short sentence restating what the user asked for, in their terms. "
+    "Recorded in the usage log. Do not include secrets."
+)
+Reason = Annotated[str | None, Field(description=REASON_DESCRIPTION, max_length=2000)]
 
 OrderStatus = Literal["pending", "paid", "fulfilled", "cancelled", "refunded"]
 ErpSyncStatus = Literal["not_synced", "synced", "failed"]
@@ -224,15 +242,133 @@ class ToolCallLogger(Middleware):
             logger.info("tool_call", extra={"fields": fields})
 
 
+# --- Usage log middleware ------------------------------------------------------------------
+
+Outcome = Literal["ok", "rejected", "error"]
+
+
+def classify_error(exc: BaseException) -> tuple[Outcome, int | None, str]:
+    """Usage-log outcome, HTTP status and error code for an exception raised by a tool call."""
+    if isinstance(exc, ApiError):
+        rejected = exc.status_code is not None and exc.status_code < 500
+        return ("rejected" if rejected else "error"), exc.status_code, exc.code
+    if isinstance(exc, ToolInputError | ValidationError):
+        return "rejected", None, "invalid_arguments"
+    if isinstance(exc, NotFoundError):
+        return "rejected", None, "unknown_tool"
+    return "error", None, "internal_error"
+
+
+def client_info(context: MiddlewareContext[Any]) -> tuple[str | None, str | None]:
+    """The MCP client's self-reported name and version (``None`` when unavailable)."""
+    try:
+        info = context.fastmcp_context.session.client_params.client_info  # type: ignore[union-attr]
+    except (AttributeError, RuntimeError):
+        return None, None
+    name = str(info.name)[:100] if info.name else None
+    version = str(info.version)[:50] if info.version else None
+    return name, version
+
+
+class ToolCallRecorder(Middleware):
+    """Record every tool call in the API's usage log (SPEC §7.1).
+
+    Each call gets a ``call_id``; the API client sends it on every request the call makes and
+    collects the request IDs. The record is posted in a background task after the result is
+    produced, so recording never changes a tool's result, raises into it or delays it. A failure
+    is logged to stderr as ``usage_log_failed`` and otherwise ignored.
+    """
+
+    def __init__(self, client: OrderOpsClient) -> None:
+        self._client = client
+        self._pending: set[asyncio.Task[None]] = set()
+
+    async def on_call_tool(
+        self,
+        context: MiddlewareContext[mt.CallToolRequestParams],
+        call_next: CallNext[mt.CallToolRequestParams, ToolResult],
+    ) -> ToolResult:
+        arguments = dict(context.message.arguments or {})
+        reason = arguments.pop("reason", None)
+        trace = CallTrace(uuid.uuid4().hex)
+        outcome: Outcome = "ok"
+        http_status: int | None = None
+        error_code: str | None = None
+        start = time.perf_counter()
+        try:
+            with trace_call(trace):
+                return await call_next(context)
+        except Exception as exc:
+            outcome, http_status, error_code = classify_error(exc)
+            raise
+        finally:
+            name, version = client_info(context)
+            self._schedule(
+                {
+                    "call_id": trace.call_id,
+                    "request_ids": trace.request_ids,
+                    "tool": context.message.name,
+                    "arguments": redact(arguments),
+                    "reason": redact(reason) if isinstance(reason, str) else None,
+                    "outcome": outcome,
+                    "http_status": http_status,
+                    "error_code": error_code,
+                    "duration_ms": round((time.perf_counter() - start) * 1000),
+                    "client_name": name,
+                    "client_version": version,
+                }
+            )
+
+    def _schedule(self, record: Json) -> None:
+        task = asyncio.create_task(self._send(record))
+        self._pending.add(task)
+        task.add_done_callback(self._pending.discard)
+
+    async def _send(self, record: Json) -> None:
+        try:
+            await self._client.record_tool_call(record)
+        except Exception as exc:
+            logger.warning(
+                "usage_log_failed",
+                extra={
+                    "fields": {
+                        "call_id": record["call_id"],
+                        "error_type": type(exc).__name__,
+                        "error_code": getattr(exc, "code", None),
+                    }
+                },
+            )
+
+    async def drain(self) -> None:
+        """Wait until every pending record has been sent (or has failed)."""
+        while self._pending:
+            await asyncio.gather(*self._pending, return_exceptions=True)
+
+    @asynccontextmanager
+    async def lifespan(self, _server: FastMCP) -> AsyncIterator[dict[str, Any]]:
+        """Server lifespan: on shutdown, give pending records a few seconds to be sent."""
+        try:
+            yield {}
+        finally:
+            if self._pending:
+                _, not_done = await asyncio.wait(set(self._pending), timeout=DRAIN_TIMEOUT_SECONDS)
+                if not_done:
+                    logger.warning("usage_log_failed", extra={"fields": {"pending": len(not_done)}})
+
+
 # --- Server --------------------------------------------------------------------------------
 
 
-def create_server(client: OrderOpsClient) -> FastMCP:
-    """Build the MCP server around an API client."""
+def create_server(client: OrderOpsClient, recorder: ToolCallRecorder | None = None) -> FastMCP:
+    """Build the MCP server around an API client; ``recorder`` enables the usage log."""
+    middleware: list[Middleware] = [ToolCallLogger()]
+    if recorder is not None:
+        middleware.append(recorder)
     mcp = FastMCP(
         "order-ops",
         instructions=INSTRUCTIONS,
-        middleware=[ToolCallLogger()],
+        middleware=middleware,
+        lifespan=recorder.lifespan if recorder is not None else None,
         mask_error_details=True,  # unexpected errors never leak internals to the agent
     )
 
@@ -242,6 +378,7 @@ def create_server(client: OrderOpsClient) -> FastMCP:
         customer_external_id: str | None = None,
         erp_sync_status: ErpSyncStatus | None = None,
         limit: Annotated[int, Field(description=f"1-{MAX_LIMIT}")] = DEFAULT_LIMIT,
+        reason: Reason = None,
     ) -> Json:
         """List the tenant's orders, newest first, optionally filtered.
 
@@ -258,13 +395,14 @@ def create_server(client: OrderOpsClient) -> FastMCP:
         return order_listing(page, limit, size)
 
     @mcp.tool(annotations={"readOnlyHint": True})
-    async def get_order(external_id: str) -> Json:
+    async def get_order(external_id: str, reason: Reason = None) -> Json:
         """Get one order by its external ID (e.g. SHOP-1001), including its items. Read-only."""
         return order_with_items(await client.get_order_by_external_id(external_id))
 
     @mcp.tool(annotations={"readOnlyHint": True})
     async def find_unsynced_orders(
         limit: Annotated[int, Field(description=f"1-{MAX_LIMIT}")] = DEFAULT_LIMIT,
+        reason: Reason = None,
     ) -> Json:
         """List paid orders that have not been synced to the ERP yet, newest first. Read-only."""
         size = clamp_limit(limit)
@@ -272,7 +410,7 @@ def create_server(client: OrderOpsClient) -> FastMCP:
         return order_listing(page, limit, size)
 
     @mcp.tool(annotations={"readOnlyHint": True})
-    async def reconcile_with_erp() -> Json:
+    async def reconcile_with_erp(reason: Reason = None) -> Json:
         """Compare paid, fulfilled and refunded orders with the ERP and list the differences.
 
         Returns totals, counts per mismatch type and the first 20 mismatches. Types:
@@ -296,6 +434,7 @@ def create_server(client: OrderOpsClient) -> FastMCP:
         customer_external_id: str,
         currency: Annotated[str, Field(description="ISO 4217 code, e.g. CAD")],
         items: Annotated[list[OrderItemInput], Field(min_length=1)],
+        reason: Reason = None,
     ) -> Json:
         """Create or update an order by external ID. Idempotent: the same input changes nothing.
 
@@ -320,7 +459,7 @@ def create_server(client: OrderOpsClient) -> FastMCP:
 
     @mcp.tool
     async def change_order_status(
-        external_id: str, new_status: OrderStatus, confirm: bool = False
+        external_id: str, new_status: OrderStatus, confirm: bool = False, reason: Reason = None
     ) -> Json:
         """Change an order's status in two steps.
 
@@ -341,7 +480,7 @@ def create_server(client: OrderOpsClient) -> FastMCP:
         }
 
     @mcp.tool(annotations={"idempotentHint": True})
-    async def mark_erp_synced(external_id: str, erp_reference: str) -> Json:
+    async def mark_erp_synced(external_id: str, erp_reference: str, reason: Reason = None) -> Json:
         """Record that an order was pushed to the ERP under `erp_reference`. Idempotent.
 
         Only paid, fulfilled or refunded orders can be synced; an order already synced under a
@@ -380,8 +519,20 @@ def create_server(client: OrderOpsClient) -> FastMCP:
     return mcp
 
 
-def main() -> int:
+def parse_args(argv: Sequence[str]) -> argparse.Namespace:
+    """Command-line options of the MCP server."""
+    parser = argparse.ArgumentParser(prog="python -m mcp_server.server")
+    parser.add_argument(
+        "--debug-key",
+        action="store_true",
+        help="use ORDER_OPS_DEBUG_API_KEY (the agent-debug key) instead of ORDER_OPS_API_KEY",
+    )
+    return parser.parse_args(list(argv))
+
+
+def main(argv: Sequence[str] = ()) -> int:
     """Entry point: configure stderr logging and serve over stdio."""
+    args = parse_args(argv)
     configure_logging()
     try:
         settings = get_settings()
@@ -392,13 +543,31 @@ def main() -> int:
             file=sys.stderr,
         )
         return 2
+    api_key = settings.api_key
+    if args.debug_key:
+        if settings.debug_api_key is None:
+            print(
+                "ORDER_OPS_DEBUG_API_KEY is not set (and not in .env.local). "
+                "Run `make seed` to create the agent-debug key.",
+                file=sys.stderr,
+            )
+            return 2
+        api_key = settings.debug_api_key
     logging.getLogger("order_ops.mcp").info(
-        "starting", extra={"fields": {"api_url": settings.api_url}}
+        "starting",
+        extra={
+            "fields": {
+                "api_url": settings.api_url,
+                "debug_key": args.debug_key,
+                "usage_log": settings.mcp_usage_log,
+            }
+        },
     )
-    client = OrderOpsClient(settings.api_url, settings.api_key.get_secret_value())
-    create_server(client).run(transport="stdio", show_banner=False)
+    client = OrderOpsClient(settings.api_url, api_key.get_secret_value())
+    recorder = ToolCallRecorder(client) if settings.mcp_usage_log else None
+    create_server(client, recorder).run(transport="stdio", show_banner=False)
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

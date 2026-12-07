@@ -3,12 +3,12 @@
 import uuid
 from datetime import datetime
 from decimal import Decimal
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic.config import JsonDict
 
-from app.models import ErpSyncStatus, OrderStatus, Role
+from app.models import ErpSyncStatus, McpOutcome, OrderStatus, Role
 
 
 class ApiKeyCreate(BaseModel):
@@ -337,3 +337,101 @@ class ReconciliationReport(BaseModel):
     checked: int = Field(description="Orders compared (status paid, fulfilled or refunded).")
     matched: int = Field(description="Checked orders whose ERP record agrees on all fields.")
     mismatches: list[Mismatch]
+
+
+# --- MCP usage log (SPEC §7.1) ---------------------------------------------------------------
+
+SafeId = Annotated[str, Field(pattern=r"^[A-Za-z0-9._-]{1,128}$")]
+
+
+class McpToolCallCreate(BaseModel):
+    """One MCP tool call, reported by the MCP server after the call finished."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [
+                {
+                    "call_id": "9b2f4c1e8a7d4e0f9c3b2a1d0e9f8a7b",
+                    "request_ids": ["5d1c...", "7e2a..."],
+                    "tool": "change_order_status",
+                    "arguments": {"external_id": "SHOP-1001", "new_status": "refunded"},
+                    "reason": "User asked to refund SHOP-1001",
+                    "outcome": "rejected",
+                    "http_status": 403,
+                    "error_code": "insufficient_role",
+                    "duration_ms": 42,
+                    "client_name": "claude-code",
+                    "client_version": "2.1.0",
+                }
+            ]
+        }
+    )
+
+    call_id: SafeId
+    request_ids: list[SafeId] = Field(default_factory=list, max_length=50)
+    tool: str = Field(min_length=1, max_length=64)
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    reason: str | None = Field(default=None, description="Cut to 500 characters.")
+    outcome: McpOutcome
+    http_status: int | None = Field(default=None, ge=100, le=599)
+    error_code: str | None = Field(default=None, max_length=64)
+    duration_ms: int = Field(ge=0)
+    client_name: str | None = Field(default=None, max_length=100)
+    client_version: str | None = Field(default=None, max_length=50)
+
+
+class McpToolCallOut(BaseModel):
+    """A recorded MCP tool call."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    key_id: uuid.UUID
+    call_id: str
+    request_ids: list[str]
+    tool: str
+    arguments: dict[str, Any]
+    reason: str | None
+    outcome: McpOutcome
+    http_status: int | None
+    error_code: str | None
+    duration_ms: int
+    client_name: str | None
+    client_version: str | None
+    created_at: datetime
+
+
+class McpToolCallPage(BaseModel):
+    """One page of recorded tool calls, newest first."""
+
+    items: list[McpToolCallOut]
+    next_cursor: str | None
+
+
+class ToolOutcomeCounts(BaseModel):
+    """Calls of one tool, by outcome."""
+
+    tool: str
+    ok: int = 0
+    rejected: int = 0
+    error: int = 0
+
+
+class ErrorCount(BaseModel):
+    """How often one tool failed with one error code."""
+
+    error_code: str
+    tool: str
+    count: int
+
+
+class McpUsageSummary(BaseModel):
+    """Counts of tool calls in a time window."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    from_: datetime = Field(alias="from", serialization_alias="from")
+    to: datetime
+    total: int
+    by_tool: list[ToolOutcomeCounts]
+    top_errors: list[ErrorCount]

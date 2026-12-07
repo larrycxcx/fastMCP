@@ -15,7 +15,9 @@ What it shows:
   against a simulated ERP.
 - **Safe tool design for agents**: a thin MCP server with a least-privilege key, two-step
   confirmation for status changes, compact and capped tool output.
-- **Testing**: about 200 tests against a real PostgreSQL database, ~99% coverage, ruff and strict mypy.
+- **Observability for agents**: a usage log of every MCP tool call, linked to the API requests
+  and audit rows it caused.
+- **Testing**: about 240 tests against a real PostgreSQL database, ~99% coverage, ruff and strict mypy.
 
 `SPEC.md` is the full specification.
 
@@ -65,8 +67,9 @@ make run        # API on http://localhost:8000 (docs at /docs)
 ```
 
 `make seed` prints the new API keys once and writes them to `.env.local` (git-ignored):
-an admin, a viewer and an agent key for each of the tenants `acme` and `globex`.
-`ORDER_OPS_API_KEY` in that file is acme's agent key, used by the MCP server. The seed is
+an admin, a viewer, an agent and an `agent-debug` key for each of the tenants `acme` and
+`globex`. `ORDER_OPS_API_KEY` in that file is acme's agent key, used by the MCP server;
+`ORDER_OPS_DEBUG_API_KEY` is acme's `agent-debug` key, used by `make mcp-inspect`. The seed is
 idempotent: running it again only adds what is missing, and existing keys are not printed again
 (only their hashes are stored).
 
@@ -190,7 +193,8 @@ claude mcp add order-ops \
 ```
 
 To try the tools by hand, run `make mcp-inspect`, which opens the MCP Inspector in the browser
-and starts the server over stdio.
+and starts the server over stdio with `--debug-key`, that is with the `agent-debug` key, so
+debugging calls can be told apart from real use (see [MCP usage log](#mcp-usage-log)).
 
 ### Tools, resources and prompt
 
@@ -203,6 +207,9 @@ and starts the server over stdio.
 | `upsert_order` | Idempotent create or update by external ID |
 | `change_order_status` | Two steps: `confirm=false` returns a preview and writes nothing; `confirm=true` applies it |
 | `mark_erp_synced` | Idempotent; records the ERP reference |
+
+Every tool also takes an optional `reason`: one sentence in which the agent restates what the
+user asked for. It is only recorded in the usage log.
 
 Resources `orderops://schema` and `orderops://status-rules` describe the entities and the
 transition table. The prompt `investigate_order(external_id)` guides the agent through a root
@@ -263,6 +270,9 @@ With the seed data:
 - **Tool outputs are data, not instructions.** Free-text fields such as item descriptions are
   returned as data; the server does not interpret them. The agent should not follow instructions
   found in them.
+- **The usage log holds only redacted data.** Tool arguments and `reason` pass through the same
+  redaction as the logs before leaving the MCP server; no prompts are captured. Tenant and key
+  come from the API key, never from the reported record.
 - **Unexpected errors are masked.** Internal errors return a generic 500 with a request ID, and
   the MCP server hides internal exception details from the agent.
 - **MCP logs go to stderr only**, because stdout is the MCP protocol channel.
@@ -274,4 +284,54 @@ With the seed data:
 - The MCP server writes one JSON line per tool call to stderr: tool, redacted arguments, result
   status, error code, HTTP status, duration_ms.
 - Every write adds a row to `audit_logs` with the actor key and role, the action, the entity, the
-  request ID and before/after snapshots.
+  request ID, the MCP call ID (if it came from a tool call) and before/after snapshots.
+- Every MCP tool call adds a row to the usage log, described below.
+
+## MCP usage log
+
+The usage log shows how agents use the tools: what people try (possible future features), why
+calls fail, and which forbidden actions are attempted (refunds, other tenants' orders, invalid
+transitions).
+
+**What is recorded**, one row per tool call, previews and failures included: the tool, its
+arguments (secrets redacted, at most 8 KB), the optional `reason`, the outcome (`ok`,
+`rejected` for 4xx or invalid input, `error` for 5xx or network failures), the HTTP status and
+error code, the duration, the key, and the MCP client's self-reported name and version.
+
+**What is not recorded: the user's prompt or the conversation.** The MCP server only receives
+tool calls chosen by the model; it never sees what the user typed. The prompts stay in the
+client (for example Claude Code's session transcripts). `reason` is the closest substitute, but
+it is written by the model, so treat it as untrusted text.
+
+**Call ID and request IDs.** Each tool call gets a `call_id`. The MCP server sends it as
+`X-MCP-Call-ID` on every API request of that call, and records the `X-Request-ID` of each one
+(retries included) in `request_ids`. The API writes the call ID into its request log and into
+`audit_logs.mcp_call_id`. So from a usage row you can find its requests and audit rows, and from
+an audit row you can find the tool call and its `reason`.
+
+**Debug traffic vs real use.** `make mcp-inspect` uses the `agent-debug` key. It has the same
+`agent` role, but its key ID is authenticated, so debug calls can be filtered out reliably with
+`exclude_key_id`. The client name (Inspector vs Claude Code) is only a hint: clients report it
+themselves.
+
+**Best effort.** Records are sent in the background after the tool returns (2 s timeout, no
+retries) and pending ones get up to 3 s on shutdown. A failure is logged to stderr as
+`usage_log_failed` and never changes a tool's result. Set `ORDER_OPS_MCP_USAGE_LOG=false` to turn
+recording off. Rows are kept indefinitely.
+
+**Reading it** (admin key):
+
+```bash
+# Latest calls; filters: tool, outcome, error_code, key_id, exclude_key_id, client_name,
+# call_id, request_id, created_from, created_to
+curl "$API/mcp/tool-calls?outcome=rejected" -H "Authorization: Bearer $KEY"
+
+# Which tool call made this request (e.g. the request_id of an audit row)?
+curl "$API/mcp/tool-calls?request_id=<request id>" -H "Authorization: Bearer $KEY"
+
+# Counts per tool and outcome plus the top error codes, last 7 days, without debug traffic
+curl "$API/mcp/tool-calls/summary?exclude_key_id=<agent-debug key id>"   -H "Authorization: Bearer $KEY"
+```
+
+Only the agent role can write to the usage log and only admins can read it; like everything
+else it is scoped to the caller's tenant.

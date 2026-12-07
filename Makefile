@@ -44,7 +44,8 @@ format:
 	$(UV) run ruff check --fix .
 	$(UV) run ruff format .
 
-# Starts the MCP server over stdio inside the MCP Inspector. The server reads
-# ORDER_OPS_API_URL / ORDER_OPS_API_KEY from the environment or from .env.local.
+# Starts the MCP server over stdio inside the MCP Inspector, with the agent-debug key
+# (ORDER_OPS_DEBUG_API_KEY from the environment or .env.local), so debugging calls can be
+# told apart from real use in the logs and the usage log.
 mcp-inspect:
-	npx -y @modelcontextprotocol/inspector $(UV) run python -m mcp_server.server
+	npx -y @modelcontextprotocol/inspector $(UV) run python -m mcp_server.server --debug-key

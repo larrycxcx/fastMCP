@@ -1,7 +1,7 @@
 """Order endpoints."""
 
 import uuid
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Query, Response, status
@@ -9,7 +9,14 @@ from fastapi import APIRouter, Query, Response, status
 from app.auth import CurrentPrincipal, WriterPrincipal
 from app.models import ErpSyncStatus, Order, OrderStatus
 from app.pagination import DEFAULT_LIMIT, CursorParam, LimitParam
-from app.routers.common import AUTH_ERRORS, WRITE_ERRORS, DbSession, ExternalId, error_example
+from app.routers.common import (
+    AUTH_ERRORS,
+    WRITE_ERRORS,
+    DbSession,
+    ExternalId,
+    as_utc,
+    error_example,
+)
 from app.schemas import (
     ErpSyncRequest,
     OrderDetail,
@@ -55,13 +62,6 @@ def to_detail(order: Order) -> OrderDetail:
             for item in sorted(order.items, key=lambda i: (i.sku, i.description, i.id))
         ],
     )
-
-
-def _as_utc(value: datetime | None) -> datetime | None:
-    """Treat naive datetimes as UTC."""
-    if value is not None and value.tzinfo is None:
-        return value.replace(tzinfo=UTC)
-    return value
 
 
 @router.put(
@@ -121,8 +121,8 @@ def list_orders(
         status=status_filter,
         customer_external_id=customer_external_id,
         erp_sync_status=erp_sync_status,
-        created_from=_as_utc(created_from),
-        created_to=_as_utc(created_to),
+        created_from=as_utc(created_from),
+        created_to=as_utc(created_to),
     )
     page = service.list_orders(db, principal.tenant_id, filters, limit, cursor)
     return OrderPage(items=[to_summary(o) for o in page.items], next_cursor=page.next_cursor)

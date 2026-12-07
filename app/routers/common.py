@@ -1,5 +1,6 @@
 """Shared router pieces: DB dependency, path parameters and error documentation."""
 
+from datetime import UTC, datetime
 from typing import Annotated, Any
 
 from fastapi import Depends, Path
@@ -12,6 +13,13 @@ DbSession = Annotated[Session, Depends(get_db)]
 ExternalId = Annotated[
     str, Path(min_length=1, max_length=100, description="ID in the source system.")
 ]
+
+
+def as_utc(value: datetime | None) -> datetime | None:
+    """Treat naive datetimes as UTC."""
+    if value is not None and value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value
 
 
 def error_example(code: str, message: str) -> dict[str, Any]:
