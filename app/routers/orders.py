@@ -11,6 +11,7 @@ from app.models import ErpSyncStatus, Order, OrderStatus
 from app.pagination import DEFAULT_LIMIT, CursorParam, LimitParam
 from app.routers.common import AUTH_ERRORS, WRITE_ERRORS, DbSession, ExternalId, error_example
 from app.schemas import (
+    ErpSyncRequest,
     OrderDetail,
     OrderItemOut,
     OrderPage,
@@ -174,3 +175,27 @@ def change_status(
     """Change an order's status."""
     order = service.change_status(db, principal, order_id, body.status, body.expected_version)
     return to_detail(order)
+
+
+@router.post(
+    "/{order_id}/mark-erp-synced",
+    response_model=OrderDetail,
+    summary="Mark an order as synced to the ERP",
+    description=(
+        "Sets `erp_sync_status=synced` and `erp_reference`. Idempotent: repeating the call with "
+        "the same reference changes nothing. Only paid, fulfilled or refunded orders can be "
+        "synced."
+    ),
+    responses={
+        **WRITE_ERRORS,
+        **_NOT_FOUND,
+        409: error_example(
+            "erp_reference_conflict", "Order 'SHOP-1001' is already synced as 'INV-9001'"
+        ),
+    },
+)
+def mark_erp_synced(
+    order_id: uuid.UUID, body: ErpSyncRequest, principal: WriterPrincipal, db: DbSession
+) -> OrderDetail:
+    """Mark an order as synced to the ERP."""
+    return to_detail(service.mark_erp_synced(db, principal, order_id, body.erp_reference))

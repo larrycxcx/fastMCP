@@ -218,9 +218,10 @@ class ErpRecord(TimestampedBase):
     """A record on the simulated ERP side, used for reconciliation."""
 
     __tablename__ = "erp_records"
+    # The simulated ERP holds at most one invoice per order.
     __table_args__ = (
         UniqueConstraint("tenant_id", "erp_reference"),
-        Index("ix_erp_records_tenant_id_order_external_id", "tenant_id", "order_external_id"),
+        UniqueConstraint("tenant_id", "order_external_id"),
     )
 
     tenant_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("tenants.id"))

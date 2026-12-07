@@ -35,6 +35,9 @@ ALLOWED_TRANSITIONS: dict[OrderStatus, frozenset[OrderStatus]] = {
     OrderStatus.refunded: frozenset(),
 }
 
+# Orders that involve money and therefore belong in the ERP (reconciled, syncable).
+ERP_STATUSES = frozenset({OrderStatus.paid, OrderStatus.fulfilled, OrderStatus.refunded})
+
 # Agents may move orders forward but never cancel or refund them (SPEC §5, §7).
 AGENT_FORBIDDEN_STATUSES = frozenset({OrderStatus.cancelled, OrderStatus.refunded})
 
@@ -350,3 +353,45 @@ def _audit(
         before=before,
         after=snapshot(order),
     )
+
+
+def mark_erp_synced(
+    db: Session, principal: Principal, order_id: uuid.UUID, erp_reference: str
+) -> Order:
+    """Record that an order was pushed to the ERP. Idempotent. Commits.
+
+    409 ``erp_reference_conflict`` if it was already synced under another reference, and
+    409 ``order_not_syncable`` unless the order is paid, fulfilled or refunded.
+    """
+    order = db.scalar(
+        select(Order)
+        .where(Order.id == order_id, Order.tenant_id == principal.tenant_id)
+        .with_for_update()
+    )
+    if order is None:
+        raise AppError(404, "order_not_found", "Order not found")
+    if order.erp_sync_status == ErpSyncStatus.synced:
+        if order.erp_reference != erp_reference:
+            raise AppError(
+                409,
+                "erp_reference_conflict",
+                f"Order '{order.external_id}' is already synced as '{order.erp_reference}'",
+            )
+        db.commit()  # nothing to change; release the row lock
+        return order
+    if order.status not in ERP_STATUSES:
+        raise AppError(
+            409,
+            "order_not_syncable",
+            f"Order '{order.external_id}' is {order.status}; only paid, fulfilled or refunded "
+            "orders can be synced to the ERP",
+        )
+
+    before = snapshot(order)
+    order.erp_sync_status = ErpSyncStatus.synced
+    order.erp_reference = erp_reference
+    order.version += 1
+    db.flush()
+    _audit(db, principal, order, "order.mark_erp_synced", before)
+    db.commit()
+    return order

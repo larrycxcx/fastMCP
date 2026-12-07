@@ -24,6 +24,8 @@ def test_request_and_response_schemas_have_examples(client: TestClient) -> None:
         "OrderDetail",
         "OrderSummary",
         "CustomerOut",
+        "ErpSyncRequest",
+        "ReconciliationReport",
     ):
         assert components[name].get("examples"), f"{name} has no example"
 

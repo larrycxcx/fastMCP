@@ -1,8 +1,18 @@
-"""Load demo data (SPEC §9). Phase 2: tenants and API keys only.
+"""Load demo data (SPEC §9): tenants, API keys, customers, orders and ERP records.
 
-Idempotent: tenants are matched by slug and keys by name, so running it again creates only
-what is missing. Raw keys can't be recovered from their hashes, so only newly created keys are
-printed, and they are merged into ``.env.local`` (git-ignored) for local use.
+Idempotent: tenants are matched by slug, keys by name, customers and orders by external ID, so
+running it again creates only what is missing and never overwrites changes made since. Raw keys
+can't be recovered from their hashes, so only newly created keys are printed, and they are
+merged into ``.env.local`` (git-ignored) for local use.
+
+Orders are generated from a fixed random seed per tenant, so every run produces the same data.
+Writes go through the services (totals, audit log). Two fields are then set directly to
+simulate history: ``created_at`` (spread over the last weeks) and the ERP sync state.
+
+ERP records (the simulated external system, so not audited) match every synced order except
+for deliberate differences, per tenant: 2 missing in ERP (the first two orders: one never
+synced, one whose sync failed), 2 amount mismatches, 1 status mismatch (refunded in the app,
+still paid in the ERP) and 1 record missing in the app. They are created once per tenant.
 
 Usage: ``python -m scripts.seed`` (or ``make seed``).
 """
@@ -19,11 +29,12 @@ from sqlalchemy.orm import Session
 
 from app.audit import record_audit
 from app.db import get_session_factory
-from app.models import ApiKey, ErpSyncStatus, Order, OrderStatus, Role, Tenant
+from app.models import ApiKey, ErpRecord, ErpSyncStatus, Order, OrderStatus, Role, Tenant
 from app.schemas import CustomerUpsert, OrderItemIn, OrderUpsert
 from app.services.api_keys import issue_api_key
 from app.services.customers import upsert_customer
-from app.services.orders import upsert_order
+from app.services.orders import ERP_STATUSES, upsert_order
+from app.services.reconciliation import expected_erp_status
 
 ENV_LOCAL_PATH = Path(".env.local")
 API_URL = "http://localhost:8000/api/v1"
@@ -80,7 +91,19 @@ STATUS_WEIGHTS: dict[OrderStatus, int] = {
     OrderStatus.cancelled: 4,
     OrderStatus.refunded: 4,
 }
-ERP_STATUSES = frozenset({OrderStatus.paid, OrderStatus.fulfilled, OrderStatus.refunded})
+CENT = Decimal("0.01")
+
+# Order index -> forced (status, ERP sync state); these orders carry the deliberate mismatches.
+FORCED_ORDERS: dict[int, tuple[OrderStatus, ErpSyncStatus]] = {
+    0: (OrderStatus.paid, ErpSyncStatus.not_synced),  # missing in ERP; SPEC example order
+    1: (OrderStatus.fulfilled, ErpSyncStatus.failed),  # missing in ERP: sync failed
+    2: (OrderStatus.paid, ErpSyncStatus.synced),  # ERP amount 10% lower
+    3: (OrderStatus.fulfilled, ErpSyncStatus.synced),  # ERP amount 12.50 higher
+    4: (OrderStatus.refunded, ErpSyncStatus.synced),  # ERP still says paid
+}
+AMOUNT_LOW_INDEX, AMOUNT_HIGH_INDEX, STATUS_MISMATCH_INDEX = 2, 3, 4
+ORPHAN_ERP_REFERENCE = "INV-9921"
+ORPHAN_ERP_AMOUNT = Decimal("45.00")
 
 
 @dataclass(frozen=True)
@@ -98,6 +121,7 @@ class SeedResult:
     new_keys: list[NewKey] = field(default_factory=list)
     customers_created: int = 0
     orders_created: int = 0
+    erp_records_created: int = 0
 
 
 def env_var_name(slug: str, role: Role) -> str:
@@ -156,8 +180,9 @@ def seed_customers(db: Session, tenant: Tenant) -> int:
 def seed_orders(db: Session, tenant: Tenant, spec: TenantSpec) -> int:
     """Create the tenant's missing demo orders; return how many were created.
 
-    The first order (e.g. ``SHOP-1001``) is always paid and not yet synced, so the SPEC's
-    example prompts have something to act on.
+    Orders that belong in the ERP are synced, except the forced ones (see ``FORCED_ORDERS``).
+    The first order (e.g. ``SHOP-1001``) is paid and not yet synced, so the SPEC's example
+    prompts have something to act on.
     """
     rng = random.Random(f"order-ops-{spec.slug}")  # noqa: S311 - demo data, not security
     now = datetime.now(UTC)
@@ -169,10 +194,9 @@ def seed_orders(db: Session, tenant: Tenant, spec: TenantSpec) -> int:
         products = rng.sample(PRODUCTS, rng.randint(1, 3))
         quantities = [rng.randint(1, 4) for _ in products]
         status = rng.choices(list(STATUS_WEIGHTS), weights=list(STATUS_WEIGHTS.values()))[0]
-        sync_roll = rng.random()
         age = timedelta(days=ORDERS_PER_TENANT - index, hours=rng.randint(0, 23))
-        if index == 0:
-            status, sync_roll = OrderStatus.paid, 1.0
+        sync = ErpSyncStatus.synced if status in ERP_STATUSES else ErpSyncStatus.not_synced
+        status, sync = FORCED_ORDERS.get(index, (status, sync))
 
         external_id = f"{spec.order_prefix}-{number}"
         if db.scalar(
@@ -192,13 +216,67 @@ def seed_orders(db: Session, tenant: Tenant, spec: TenantSpec) -> int:
         )
         order = upsert_order(db, None, tenant.id, external_id, body).order
         order.created_at = now - age
-        if status in ERP_STATUSES and sync_roll < 0.8:
-            synced = sync_roll < 0.7
-            order.erp_sync_status = ErpSyncStatus.synced if synced else ErpSyncStatus.failed
-            order.erp_reference = f"INV-{number + 8000}" if synced else None
+        order.erp_sync_status = sync
+        if sync == ErpSyncStatus.synced:
+            order.erp_reference = erp_reference(number)
         created += 1
     db.commit()
     return created
+
+
+def erp_reference(order_number: int) -> str:
+    """ERP invoice number of a seeded order, e.g. ``INV-9001`` for order 1001."""
+    return f"INV-{order_number + 8000}"
+
+
+def seed_erp_records(db: Session, tenant: Tenant, spec: TenantSpec) -> int:
+    """Create the tenant's ERP records once (skipped if it has any); return how many."""
+    if db.scalar(select(ErpRecord.id).where(ErpRecord.tenant_id == tenant.id).limit(1)):
+        return 0
+
+    def external_id(index: int) -> str:
+        return f"{spec.order_prefix}-{spec.first_order_number + index}"
+
+    synced = db.scalars(
+        select(Order).where(
+            Order.tenant_id == tenant.id,
+            Order.erp_sync_status == ErpSyncStatus.synced,
+            Order.status.in_(ERP_STATUSES),
+        )
+    ).all()
+    records: list[ErpRecord] = []
+    for order in synced:
+        amount = order.total_amount
+        if order.external_id == external_id(AMOUNT_LOW_INDEX):
+            amount = (amount * Decimal("0.9")).quantize(CENT)
+        elif order.external_id == external_id(AMOUNT_HIGH_INDEX):
+            amount += Decimal("12.50")
+        status = expected_erp_status(order.status) or "paid"
+        if order.external_id == external_id(STATUS_MISMATCH_INDEX):
+            status = "paid"
+        records.append(
+            ErpRecord(
+                tenant_id=tenant.id,
+                order_external_id=order.external_id,
+                erp_reference=order.erp_reference or f"INV-{order.external_id}",
+                amount=amount,
+                currency=order.currency,
+                status=status,
+            )
+        )
+    records.append(  # an invoice for an order the app has never heard of
+        ErpRecord(
+            tenant_id=tenant.id,
+            order_external_id=external_id(ORDERS_PER_TENANT + 48),
+            erp_reference=ORPHAN_ERP_REFERENCE,
+            amount=ORPHAN_ERP_AMOUNT,
+            currency=spec.currency,
+            status="paid",
+        )
+    )
+    db.add_all(records)
+    db.commit()
+    return len(records)
 
 
 def seed(db: Session) -> SeedResult:
@@ -210,6 +288,7 @@ def seed(db: Session) -> SeedResult:
         db.commit()
         result.customers_created += seed_customers(db, tenant)
         result.orders_created += seed_orders(db, tenant, spec)
+        result.erp_records_created += seed_erp_records(db, tenant, spec)
     return result
 
 
@@ -237,7 +316,10 @@ def main() -> int:
     with get_session_factory()() as db:
         result = seed(db)
 
-    print(f"Customers created: {result.customers_created}, orders created: {result.orders_created}")
+    print(
+        f"Customers created: {result.customers_created}, orders created: "
+        f"{result.orders_created}, ERP records created: {result.erp_records_created}"
+    )
     if not result.new_keys:
         print("API keys already present; no new keys created.")
         return 0

@@ -3,7 +3,7 @@
 import uuid
 from datetime import datetime
 from decimal import Decimal
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic.config import JsonDict
@@ -226,3 +226,114 @@ class StatusChange(BaseModel):
 
     status: OrderStatus
     expected_version: int = Field(ge=1, description="The order's current `version`.")
+
+
+# --- ERP sync and reconciliation -----------------------------------------------------------
+
+
+class ErpSyncRequest(BaseModel):
+    """Request body for marking an order as synced to the ERP."""
+
+    model_config = ConfigDict(json_schema_extra={"examples": [{"erp_reference": "INV-9001"}]})
+
+    erp_reference: str = Field(min_length=1, max_length=100, description="ERP document ID.")
+
+
+class MissingInErp(BaseModel):
+    """An order that should be in the ERP but has no ERP record."""
+
+    type: Literal["missing_in_erp"] = "missing_in_erp"
+    order_external_id: str
+    app_amount: Decimal
+    app_currency: str
+    app_status: OrderStatus
+    erp_sync_status: ErpSyncStatus
+
+
+class AmountMismatch(BaseModel):
+    """The ERP amount or currency differs from the order total."""
+
+    type: Literal["amount_mismatch"] = "amount_mismatch"
+    order_external_id: str
+    erp_reference: str
+    app_amount: Decimal
+    erp_amount: Decimal
+    app_currency: str
+    erp_currency: str
+
+
+class StatusMismatch(BaseModel):
+    """The ERP status differs from what the order's status implies."""
+
+    type: Literal["status_mismatch"] = "status_mismatch"
+    order_external_id: str
+    erp_reference: str
+    app_status: OrderStatus
+    erp_status: str
+
+
+class MissingInApp(BaseModel):
+    """An ERP record whose order does not exist in the app."""
+
+    type: Literal["missing_in_app"] = "missing_in_app"
+    erp_reference: str
+    order_external_id: str
+    erp_amount: Decimal
+    erp_currency: str
+
+
+Mismatch = Annotated[
+    MissingInErp | AmountMismatch | StatusMismatch | MissingInApp, Field(discriminator="type")
+]
+
+
+class ReconciliationReport(BaseModel):
+    """Result of comparing the tenant's orders with its ERP records."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [
+                {
+                    "checked": 120,
+                    "matched": 115,
+                    "mismatches": [
+                        {
+                            "type": "missing_in_erp",
+                            "order_external_id": "SHOP-1042",
+                            "app_amount": "80.50",
+                            "app_currency": "CAD",
+                            "app_status": "paid",
+                            "erp_sync_status": "not_synced",
+                        },
+                        {
+                            "type": "amount_mismatch",
+                            "order_external_id": "SHOP-1007",
+                            "erp_reference": "INV-9007",
+                            "app_amount": "120.00",
+                            "erp_amount": "112.00",
+                            "app_currency": "CAD",
+                            "erp_currency": "CAD",
+                        },
+                        {
+                            "type": "status_mismatch",
+                            "order_external_id": "SHOP-1011",
+                            "erp_reference": "INV-9011",
+                            "app_status": "refunded",
+                            "erp_status": "paid",
+                        },
+                        {
+                            "type": "missing_in_app",
+                            "erp_reference": "INV-9921",
+                            "order_external_id": "SHOP-1099",
+                            "erp_amount": "45.00",
+                            "erp_currency": "CAD",
+                        },
+                    ],
+                }
+            ]
+        }
+    )
+
+    checked: int = Field(description="Orders compared (status paid, fulfilled or refunded).")
+    matched: int = Field(description="Checked orders whose ERP record agrees on all fields.")
+    mismatches: list[Mismatch]

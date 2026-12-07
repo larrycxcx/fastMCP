@@ -5,7 +5,18 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.auth import hash_api_key
-from app.models import ApiKey, AuditLog, Customer, ErpSyncStatus, Order, OrderStatus, Role, Tenant
+from app.models import (
+    ApiKey,
+    AuditLog,
+    Customer,
+    ErpRecord,
+    ErpSyncStatus,
+    Order,
+    OrderStatus,
+    Role,
+    Tenant,
+)
+from app.services.orders import ERP_STATUSES
 from scripts import seed as seed_module
 from scripts.seed import NewKey, env_var_name, seed, write_env_local
 
@@ -20,7 +31,13 @@ def test_seed_creates_everything_once(db_session: Session) -> None:
         for role in ("ADMIN", "VIEWER", "AGENT")
     }
     assert (first.customers_created, first.orders_created) == (20, 100)
-    assert (second.new_keys, second.customers_created, second.orders_created) == ([], 0, 0)
+    assert first.erp_records_created > 0
+    assert (
+        second.new_keys,
+        second.customers_created,
+        second.orders_created,
+        second.erp_records_created,
+    ) == ([], 0, 0, 0)
 
     def count(model: type) -> int:
         return db_session.scalar(select(func.count()).select_from(model)) or 0
@@ -58,6 +75,14 @@ def test_seeded_orders_are_varied_and_consistent(db_session: Session) -> None:
     first = next(o for o in orders if o.external_id == "SHOP-1001")
     assert first.status == OrderStatus.paid
     assert first.erp_sync_status == ErpSyncStatus.not_synced
+
+    in_scope = [o for o in orders if o.status in ERP_STATUSES]
+    unsynced = [o.external_id for o in in_scope if o.erp_sync_status != ErpSyncStatus.synced]
+    assert sorted(unsynced) == ["SHOP-1001", "SHOP-1002"]
+    erp_count = db_session.scalar(
+        select(func.count()).select_from(ErpRecord).where(ErpRecord.tenant_id == acme.id)
+    )
+    assert erp_count == len(in_scope) - 2 + 1  # synced orders + one orphan record
 
 
 def test_seed_does_not_overwrite_later_changes(db_session: Session) -> None:
@@ -130,7 +155,7 @@ def test_main_prints_new_keys_then_nothing(
     second_output = capsys.readouterr().out
 
     assert first_output.count("_API_KEY=oo_") == 6
-    assert "Customers created: 20, orders created: 100" in first_output
+    assert "Customers created: 20, orders created: 100, ERP records" in first_output
     assert env_path.exists()
     assert "no new keys" in second_output
-    assert "Customers created: 0, orders created: 0" in second_output
+    assert "Customers created: 0, orders created: 0, ERP records created: 0" in second_output
