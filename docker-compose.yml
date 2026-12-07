@@ -6,7 +6,8 @@ services:
       POSTGRES_PASSWORD: order_ops
       POSTGRES_DB: order_ops
     ports:
-      - "5432:5432"
+      # Host port defaults to 5433 so it does not clash with a locally installed PostgreSQL.
+      - "${POSTGRES_PORT:-5433}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./docker/init-test-db.sql:/docker-entrypoint-initdb.d/init-test-db.sql:ro

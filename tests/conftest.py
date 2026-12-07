@@ -18,7 +18,7 @@ from app.config import Settings
 from app.db import build_engine
 from app.main import create_app
 
-DEFAULT_TEST_DATABASE_URL = "postgresql+psycopg://order_ops:order_ops@localhost:5432/order_ops_test"
+DEFAULT_TEST_DATABASE_URL = "postgresql+psycopg://order_ops:order_ops@localhost:5433/order_ops_test"
 
 
 @pytest.fixture

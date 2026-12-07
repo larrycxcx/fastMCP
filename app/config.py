@@ -16,7 +16,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "Order Ops"
-    database_url: str = "postgresql+psycopg://order_ops:order_ops@localhost:5432/order_ops"
+    database_url: str = "postgresql+psycopg://order_ops:order_ops@localhost:5433/order_ops"
     log_level: str = "INFO"
     api_prefix: str = "/api/v1"
 
