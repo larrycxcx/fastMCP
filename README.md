@@ -354,3 +354,7 @@ curl "$API/mcp/tool-calls/summary?exclude_key_id=<agent-debug key id>"   -H "Aut
 
 Only the agent role can write to the usage log and only admins can read it; like everything
 else it is scoped to the caller's tenant.
+
+## License
+
+[MIT](LICENSE)
