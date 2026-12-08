@@ -346,7 +346,7 @@ Must-have tests:
   - `/health/ready` returns 200 with the database up and 503 `database_unavailable` (no details) when the session cannot connect; `/health` stays 200 in both cases;
   - `scripts.seed --no-env-file` prints the keys and writes no file;
   - `kubectl kustomize deploy/k8s/overlays/kind` renders without errors (run in CI, no cluster needed);
-  - a CI job creates a kind cluster, builds and loads the image, runs `make kind-deploy` and `make kind-seed`, then checks `/health/ready` and one authenticated request through the Ingress. It runs separately from the unit-test job.
+  - a CI job creates a kind cluster, builds and loads the image, runs `make kind-deploy` and `make kind-seed`, then checks `/health/ready` and one authenticated request through the Gateway. It runs separately from the unit-test job.
 
 ---
 
@@ -363,7 +363,7 @@ Must-have tests:
 - `make mcp-inspect` — open the MCP Inspector against the server, using `ORDER_OPS_DEBUG_API_KEY` from `.env.local` as the server's `ORDER_OPS_API_KEY` (fails with a clear message if it is missing)
 - `make image` — build the API image for the local architecture, tagged with the git SHA
 - `make image-multiarch` — build for `linux/amd64` and `linux/arm64` with buildx; push only if `REGISTRY` is set
-- `make kind-up` / `make kind-down` — create or delete the kind cluster (with ingress-nginx)
+- `make kind-up` / `make kind-down` — create or delete the kind cluster (with Envoy Gateway)
 - `make kind-secret` — create the git-ignored dev Secret file with random passwords if it is missing
 - `make kind-deploy` — build the image, load it into kind, apply the kind overlay, run the migrate Job, wait for the rollout
 - `make kind-seed` — run the seed Job and print its logs (the raw keys)
@@ -419,7 +419,7 @@ README with diagram, design decisions, security notes; coverage ≥ 85%; final c
 *Accept:* usage-log tests (§10) pass; coverage stays ≥ 85%; with the API running, a preview, a confirmed change and a refund attempt in the MCP Inspector produce three rows visible via `GET /mcp/tool-calls`; the confirmed change's row lists two request IDs and its `call_id` matches its audit row's `mcp_call_id`; those rows carry the `agent-debug` key, while calls from Claude Code carry the regular agent key, and `exclude_key_id` leaves the debug rows out of the summary.
 
 **Phase 8 — Container image and local Kubernetes (kind)**
-`/health/ready`, `seed --no-env-file`, `Dockerfile` and `.dockerignore`, `deploy/kind/cluster.yaml`, Kustomize `base` and `overlays/kind`, make targets (§11), CI render check and kind smoke job, README section, and a short addition to `docs/architecture.md` and `docs/design-decisions.md` (Job vs initContainer, probes, secrets). Build in this order, checking each step before the next: image runs with `docker run` against the Compose database → cluster with Ingress → Postgres → migrate Job → API → seed → MCP server against the cluster.
+`/health/ready`, `seed --no-env-file`, `Dockerfile` and `.dockerignore`, `deploy/kind/cluster.yaml`, Kustomize `base` and `overlays/kind`, make targets (§11), CI render check and kind smoke job, README section, and a short addition to `docs/architecture.md` and `docs/design-decisions.md` (Job vs initContainer, probes, secrets). Build in this order, checking each step before the next: image runs with `docker run` against the Compose database → cluster with Envoy Gateway → Postgres → migrate Job → API → seed → MCP server against the cluster.
 *Accept:* `make lint` and `make test` pass; the image builds for amd64 and arm64 and runs as non-root; from a clean machine with Docker, kind and kubectl, `make kind-up kind-secret kind-deploy kind-seed` ends with both API pods ready and `curl http://localhost:8080/health/ready` returning 200; an authenticated `curl` lists acme's orders; deleting one API pod causes no failed requests to `/health` during the restart; deleting the Postgres pod keeps the data (PVC); the MCP server pointed at the cluster passes the four example prompts; `make kind-down` removes everything; the CI kind job is green.
 
 **Phase 9 — Oracle Cloud (outline; refine the spec before starting)**
@@ -443,7 +443,7 @@ Goal: run the API and PostgreSQL in a local [kind](https://kind.sigs.k8s.io/) cl
 Host (Windows)                          kind cluster, namespace order-ops
 ──────────────                          ─────────────────────────────────
 Claude Code + mcp_server (stdio) ─┐
-curl / browser ───────────────────┴─▶ localhost:8080 ─▶ Ingress (ingress-nginx)
+curl / browser ───────────────────┴─▶ localhost:8080 ─▶ Gateway + HTTPRoute (Envoy Gateway)
                                                           └─▶ Service api ─▶ Deployment api (2 pods)
                                                                                  └─▶ Service postgres ─▶ StatefulSet postgres + PVC
                                         Job migrate (alembic upgrade head) ─▶ postgres
@@ -474,14 +474,14 @@ Plain YAML with Kustomize (built into `kubectl`, `kubectl apply -k`). No Helm ch
 ```
 deploy/
 ├── kind/
-│   └── cluster.yaml          # one node, ingress-ready label, port 80 → host 8080
+│   └── cluster.yaml          # one node, node port 30080 → host 8080
 └── k8s/
     ├── base/                 # environment-neutral
     │   ├── kustomization.yaml
     │   ├── namespace.yaml    # order-ops
     │   ├── postgres.yaml     # StatefulSet, headless Service, volumeClaimTemplate
     │   ├── api.yaml          # Deployment, Service (ClusterIP)
-    │   ├── ingress.yaml      # path-based: / → api
+    │   ├── gateway.yaml      # GatewayClass, Gateway, HTTPRoute (path-based: / → api)
     │   ├── migrate-job.yaml
     │   └── configmap.yaml    # ORDER_OPS_LOG_LEVEL, ORDER_OPS_API_PREFIX
     └── overlays/
@@ -501,24 +501,26 @@ Rules for `base/` (so overlays only change environment details):
 - **PostgreSQL:**
   - `postgres:16` StatefulSet, 1 replica, data on a PVC (1Gi in kind);
   - readiness `pg_isready`;
-  - reachable only inside the cluster: no Ingress, no NodePort.
+  - reachable only inside the cluster: no route, no NodePort.
 - **Migrations run as a Job, not an initContainer.** One run per release, not one per pod, so replicas never race on the schema. `make kind-deploy` applies the manifests, waits for Postgres, runs the migrate Job to completion, then waits for the API rollout. A failed migration stops the deploy, and the old pods keep serving.
 - **Seed Job** exists only in the kind overlay and is started on demand (`make kind-seed`). It must never be part of a cloud overlay.
 
 ### 14.4 Local cluster (kind)
 
 - **Requirements:** Docker, `kind`, `kubectl`. On Windows: `winget install Kubernetes.kind`; kubectl ships with Docker Desktop.
-- **Ingress:** ingress-nginx, installed from its pinned kind manifest by `make kind-up`.
+- **Traffic entry: Gateway API with Envoy Gateway**, not the Ingress API. ingress-nginx was retired by the Kubernetes project in March 2026 (no more releases or security fixes), and Gateway API is the recommended replacement. `make kind-up` installs a pinned Envoy Gateway release (`install.yaml`, which includes the Gateway API CRDs) with server-side apply.
+  - `base/` holds a `GatewayClass` (`controllerName: gateway.envoyproxy.io/gatewayclass-controller`), a `Gateway` with one HTTP listener on port 80, and an `HTTPRoute` sending `/` to the `api` Service.
+  - kind has no load balancer, so the kind overlay adds an `EnvoyProxy` resource (referenced from the Gateway's `infrastructure.parametersRef`) that makes the Envoy Service a `NodePort` pinned to 30080 through `envoyService.patch`; `deploy/kind/cluster.yaml` maps node port 30080 to host port `KIND_HTTP_PORT`. Cloud overlays leave the default `LoadBalancer` type.
 - **Address:** the API is served at `http://localhost:8080/api/v1`. Port 8080, because 8000 is `make run` and 80 is often taken on Windows. The port is configurable as `KIND_HTTP_PORT`, applied when the cluster is created. The address is path-based on `localhost`, not a `*.localhost` host name, which Windows does not resolve for non-browser clients such as the MCP server.
 - **Pointing the MCP server at the cluster:** set `ORDER_OPS_API_URL=http://localhost:8080/api/v1` and an agent key from the seed Job's logs. The README shows how.
-- **Room for more apps:** other apps (e.g. a separate static web game) can later be added to the same cluster in their own namespace with their own Ingress paths. That work belongs to those projects, not this repository.
+- **Room for more apps:** other apps (e.g. a separate static web game) can later be added to the same cluster in their own namespace with their own `HTTPRoute`s on the same Gateway. That work belongs to those projects, not this repository.
 
 ### 14.5 Oracle Cloud (Phase 9, outline only)
 
 To be refined before Phase 9 starts, because the free tier has changed recently (see the README notes at that time). Expected differences, all in `overlays/oracle/`:
 - **Image:** pulled from a registry (OCIR or GHCR) with an `imagePullSecret`; multi-arch image required.
 - **Storage:** the OCI block-volume storage class.
-- **Ingress:** a host name, TLS via cert-manager and Let's Encrypt, and rate limiting on the Ingress. `/docs` is reachable only if explicitly enabled.
+- **Gateway:** a host name and an HTTPS listener with TLS from cert-manager and Let's Encrypt; rate limiting with Envoy Gateway's `BackendTrafficPolicy`; the Envoy Service as a `LoadBalancer` (OCI load balancer). `/docs` is reachable only if explicitly enabled.
 - **Secrets:** created out of band (`kubectl create secret` or OCI Vault), never from a file in the repository.
 - **Backups:** a `CronJob` running `pg_dump` to object storage.
 - **No seed Job.**
