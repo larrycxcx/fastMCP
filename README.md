@@ -271,10 +271,64 @@ With the seed data:
 The same API and PostgreSQL can run in a local [kind](https://kind.sigs.k8s.io/) cluster. The MCP
 server is not deployed: it stays a local stdio process and calls the cluster over HTTP.
 
+### How Docker and Kubernetes fit together
+
+kind ("Kubernetes in Docker") runs a standard Kubernetes cluster whose node is a Docker
+container. Inside that node, Kubernetes runs the pods with its own container runtime, so the pods
+are containers inside a container.
+
+```mermaid
+flowchart TB
+    subgraph host ["Developer machine (Windows, macOS or Linux)"]
+        tools["make, docker, kind, kubectl"]
+        devapi["make run<br/>API on :8000"]
+        mcp["Claude Code + mcp_server<br/>(stdio)"]
+        subgraph vm ["Docker engine (on Windows and macOS: a Linux VM)"]
+            images[("Docker images<br/>order-ops-api:&lt;git sha&gt;")]
+            composedb[("Compose container fastmcp-db-1<br/>PostgreSQL :5433")]
+            subgraph node ["kind node container order-ops-control-plane"]
+                cp["Control plane<br/>apiserver, etcd, scheduler, controllers"]
+                kubelet["kubelet + containerd<br/>(the node's own runtime)"]
+                nodeimages[("Node image store")]
+                subgraph pods ["Pods, namespace order-ops"]
+                    envoy["Envoy proxy<br/>NodePort 30080"]
+                    api["api x2<br/>Deployment"]
+                    pg[("postgres-0<br/>StatefulSet")]
+                    jobs["migrate, seed<br/>Jobs"]
+                end
+                pvc[("PVC on the node's disk")]
+            end
+        end
+    end
+
+    tools -- "docker build" --> images
+    images -- "kind load" --> nodeimages
+    tools -- "kubectl apply" --> cp
+    cp -- "schedules pods" --> kubelet
+    kubelet -- "starts containers from" --> nodeimages
+    devapi -- "localhost:5433" --> composedb
+    mcp -- "localhost:8088, mapped to node port 30080" --> envoy
+    envoy --> api --> pg
+    jobs --> pg
+    pg --- pvc
 ```
-Claude Code + mcp_server ──▶ localhost:8088 ──▶ Envoy Gateway ──▶ api (2 pods) ──▶ postgres + PVC
-                                                  migrate Job, seed Job ──────────▶ postgres
-```
+
+What this explains:
+
+- **Two separate databases.** `make run` uses the Compose container on port 5433; the cluster uses
+  `postgres-0`. They share no data and no API keys.
+- **Why `kind load`.** The node runs its own containerd and does not see Docker's image store, so
+  each built image is copied into the node.
+- **Why port 8088 reaches the cluster.** kind maps `127.0.0.1:8088` on the host to port 30080 on
+  the node container, where the Envoy Service listens and routes by the Gateway API rules.
+- **`docker ps` shows one container for the whole cluster.** Pods are listed with `kubectl`.
+- **Who restarts what.** kubelet restarts crashed containers; the Deployment and StatefulSet
+  controllers recreate deleted pods. kind only creates the node.
+- **On a cloud provider** (EKS, GKE, OKE) the node is a virtual machine, the control plane is run
+  by the provider, and images come from a registry instead of `kind load`. The manifests are the
+  same.
+
+### Commands
 
 Requirements: Docker, [kind](https://kind.sigs.k8s.io/docs/user/quick-start/#installation)
 (`winget install Kubernetes.kind` on Windows) and kubectl (included with Docker Desktop).
