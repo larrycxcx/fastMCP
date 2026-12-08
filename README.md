@@ -1,5 +1,7 @@
 # Order Ops
 
+[![CI](https://github.com/larrycxcx/fastMCP/actions/workflows/ci.yml/badge.svg)](https://github.com/larrycxcx/fastMCP/actions/workflows/ci.yml)
+
 A multi-tenant order service built with **FastAPI + PostgreSQL**, exposed to AI agents through an
 **MCP server** that calls the REST API. It is a small but production-shaped portfolio project.
 
@@ -62,7 +64,15 @@ mcp_server/
   server.py          tools, resources, prompt
   api_client.py      typed httpx client: timeouts, retries, readable errors
 migrations/          Alembic
-scripts/seed.py      demo data
+scripts/
+  seed.py            demo data
+  kind_secret.py     dev Secret file for the kind cluster
+  mcp_docs.py        generates docs/mcp-tools.md
+deploy/
+  kind/              kind cluster config (port mapping)
+  k8s/base/          environment-neutral manifests: api, postgres, migrate Job, Gateway
+  k8s/overlays/kind/ image tag, dev Secret, Envoy node port, seed Job
+Dockerfile           multi-stage, non-root runtime image
 tests/
 ```
 
@@ -100,6 +110,16 @@ make test       # pytest with coverage
 Tests use a separate database, `order_ops_test`, created by the Docker init script. The suite
 drops and rebuilds its schema, and refuses to touch a database whose name does not end in
 `_test`. Without a database the PostgreSQL tests are skipped locally but fail in CI.
+
+GitHub Actions runs two jobs on every push and pull request:
+
+- **test**: `make lint` and `make test` against a PostgreSQL 16 service container. This includes
+  rendering the Kubernetes manifests and checking their rules (probes, limits, locked-down pods,
+  secrets only from the Secret).
+- **deploy-smoke**: creates a throwaway kind cluster with the same `make kind-up`,
+  `make kind-deploy` and `make kind-seed` used locally, then sends an unauthenticated readiness
+  request and an authenticated API request through the Gateway. Seeded keys go to a file and are
+  masked, never printed to the public log.
 
 ## Using the API
 
@@ -297,6 +317,8 @@ make kind-down     # delete the cluster
   ```
 
   If `kind`'s path is not picked up yet after installing it, pass it: `make kind-up KIND=<path>`.
+  For a terminal UI over the same information, [k9s](https://k9scli.io/) works with
+  `k9s --context kind-order-ops`.
 
 `make image-multiarch` builds the image for `linux/amd64` and `linux/arm64` (Arm is what Oracle
 Cloud's free tier uses); with `REGISTRY=...` it also pushes.
@@ -333,7 +355,8 @@ alternatives and costs for each.
 - **Simulated ERP.** ERP records live in their own table in the same database. A real ERP
   integration is out of scope.
 - **Out of scope:** frontend, real Shopify/NetSuite connections, user passwords or OAuth, message
-  queues, cloud deployment.
+  queues, cloud deployment (the app runs locally and in kind; an Oracle Cloud deployment is only
+  outlined in SPEC §14.5).
 
 ## Security notes
 
