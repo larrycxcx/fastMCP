@@ -21,6 +21,7 @@ Principles:
 - Every write is **idempotent** where it can be retried (upsert by external ID).
 - Every write is recorded in an **audit log**.
 - Every MCP tool call is recorded in a **usage log** (§7.1), so the team can see what agents try, what fails and why.
+- The API ships as one container image and runs on Kubernetes (§14); the MCP server stays on the user's machine.
 
 ---
 
@@ -49,6 +50,9 @@ order-ops/
 ├── pyproject.toml
 ├── Makefile
 ├── docker-compose.yml      # postgres (+ optional api service)
+├── Dockerfile              # API image, multi-stage, non-root (§14.1)
+├── .dockerignore
+├── deploy/                 # kind cluster config and Kustomize manifests (§14.3)
 ├── .env.example
 ├── alembic.ini
 ├── migrations/
@@ -162,7 +166,8 @@ Every response includes an `X-Request-ID` header (accept one from the client or 
 An optional `X-MCP-Call-ID` request header names the MCP tool call a request belongs to (§7.1). It is accepted only if it matches the same pattern as request IDs, otherwise ignored. It is a correlation label, not a credential: it is added to the request log line and to any audit rows the request writes (`mcp_call_id`), and changes nothing else.
 
 ### Health
-- `GET /health` → `{ "status": "ok" }` (no auth)
+- `GET /health` → `{ "status": "ok" }` (no auth). Liveness: does not touch the database.
+- `GET /health/ready` → `{ "status": "ready" }`, or 503 `database_unavailable` (no auth). Readiness: runs `SELECT 1` (§14.2).
 
 ### API keys (admin only)
 - `POST /api-keys` → create key; returns the raw key once
@@ -337,6 +342,11 @@ Must-have tests:
   - the `call_id`, `request_id`, `client_name`, `key_id` and `exclude_key_id` filters find the right rows, in the list and in the summary;
   - the seed creates an `agent-debug` key per tenant with the `agent` role and writes `ORDER_OPS_DEBUG_API_KEY`;
   - the summary counts are exact for seeded rows.
+- **Deployment (Phase 8):**
+  - `/health/ready` returns 200 with the database up and 503 `database_unavailable` (no details) when the session cannot connect; `/health` stays 200 in both cases;
+  - `scripts.seed --no-env-file` prints the keys and writes no file;
+  - `kubectl kustomize deploy/k8s/overlays/kind` renders without errors (run in CI, no cluster needed);
+  - a CI job creates a kind cluster, builds and loads the image, runs `make kind-deploy` and `make kind-seed`, then checks `/health/ready` and one authenticated request through the Ingress. It runs separately from the unit-test job.
 
 ---
 
@@ -351,8 +361,14 @@ Must-have tests:
 - `make lint` — ruff + mypy
 - `make mcp-docs` — regenerate `docs/mcp-tools.md` from the server's `tools/list`, `resources/list` and `prompts/list` (committed; a test fails when it is stale, so tool description changes show up in review)
 - `make mcp-inspect` — open the MCP Inspector against the server, using `ORDER_OPS_DEBUG_API_KEY` from `.env.local` as the server's `ORDER_OPS_API_KEY` (fails with a clear message if it is missing)
+- `make image` — build the API image for the local architecture, tagged with the git SHA
+- `make image-multiarch` — build for `linux/amd64` and `linux/arm64` with buildx; push only if `REGISTRY` is set
+- `make kind-up` / `make kind-down` — create or delete the kind cluster (with ingress-nginx)
+- `make kind-secret` — create the git-ignored dev Secret file with random passwords if it is missing
+- `make kind-deploy` — build the image, load it into kind, apply the kind overlay, run the migrate Job, wait for the rollout
+- `make kind-seed` — run the seed Job and print its logs (the raw keys)
 
-README must include: what the project shows, the architecture diagram, setup steps, example `curl` calls, how to connect the MCP server to Claude Code, example prompts, design decisions and trade-offs, and security notes.
+README must include: what the project shows, the architecture diagram, setup steps, example `curl` calls, how to connect the MCP server to Claude Code, example prompts, design decisions and trade-offs, security notes, and (from Phase 8) running on kind: requirements, the make targets, where the keys come from, pointing the MCP server at the cluster, and troubleshooting with `kubectl get pods`, `kubectl logs` and `kubectl describe`.
 
 Connecting to Claude Code (document this in README):
 ```bash
@@ -402,9 +418,108 @@ README with diagram, design decisions, security notes; coverage ≥ 85%; final c
 `McpToolCall` model, migration (new table plus `audit_logs.mcp_call_id`), `X-MCP-Call-ID` handling in the API, `POST`/`GET`/summary endpoints, optional `reason` on every tool, recording middleware that sends `call_id` and collects `request_ids`, `agent-debug` seed key and `make mcp-inspect` using it, README section (what is recorded, what is not, debug vs real traffic, privacy).
 *Accept:* usage-log tests (§10) pass; coverage stays ≥ 85%; with the API running, a preview, a confirmed change and a refund attempt in the MCP Inspector produce three rows visible via `GET /mcp/tool-calls`; the confirmed change's row lists two request IDs and its `call_id` matches its audit row's `mcp_call_id`; those rows carry the `agent-debug` key, while calls from Claude Code carry the regular agent key, and `exclude_key_id` leaves the debug rows out of the summary.
 
+**Phase 8 — Container image and local Kubernetes (kind)**
+`/health/ready`, `seed --no-env-file`, `Dockerfile` and `.dockerignore`, `deploy/kind/cluster.yaml`, Kustomize `base` and `overlays/kind`, make targets (§11), CI render check and kind smoke job, README section, and a short addition to `docs/architecture.md` and `docs/design-decisions.md` (Job vs initContainer, probes, secrets). Build in this order, checking each step before the next: image runs with `docker run` against the Compose database → cluster with Ingress → Postgres → migrate Job → API → seed → MCP server against the cluster.
+*Accept:* `make lint` and `make test` pass; the image builds for amd64 and arm64 and runs as non-root; from a clean machine with Docker, kind and kubectl, `make kind-up kind-secret kind-deploy kind-seed` ends with both API pods ready and `curl http://localhost:8080/health/ready` returning 200; an authenticated `curl` lists acme's orders; deleting one API pod causes no failed requests to `/health` during the restart; deleting the Postgres pod keeps the data (PVC); the MCP server pointed at the cluster passes the four example prompts; `make kind-down` removes everything; the CI kind job is green.
+
+**Phase 9 — Oracle Cloud (outline; refine the spec before starting)**
+`overlays/oracle` as described in §14.5: registry image, block storage, host name with TLS, rate limits, out-of-band Secrets, `pg_dump` backups, no seed.
+*Accept:* to be written when the phase is specified.
+
 ---
 
 ## 13. Out of scope
 
-No frontend, no real Shopify/NetSuite connection, no user passwords or OAuth, no message queue, no deployment to cloud (Docker Compose locally is enough). No capture of users' prompts or conversations (the MCP server cannot see them; see §7.1), and no analytics dashboard for the usage log.
+No frontend, no real Shopify/NetSuite connection, no user passwords or OAuth, no message queue. No cloud deployment before Phase 9 (Phase 8 is a local kind cluster). No Helm chart, service mesh, PostgreSQL operator or high-availability database, and no deployment of the MCP server itself (it stays a local stdio process; a remote MCP transport is a later extension). No capture of users' prompts or conversations (the MCP server cannot see them; see §7.1), and no analytics dashboard for the usage log.
 Possible later extensions: React admin page, an agent endpoint that calls the Claude API, RAG over order notes with pgvector, evals for agent answers.
+
+---
+
+## 14. Container image and Kubernetes deployment
+
+Goal: run the API and PostgreSQL in a local [kind](https://kind.sigs.k8s.io/) cluster (Phase 8), with manifests written so that moving to Oracle Cloud later (Phase 9) only needs a new overlay. The MCP server is **not** deployed: it is a stdio process started by the MCP client on the user's machine, and it reaches the cluster's API over HTTP like any other client.
+
+```
+Host (Windows)                          kind cluster, namespace order-ops
+──────────────                          ─────────────────────────────────
+Claude Code + mcp_server (stdio) ─┐
+curl / browser ───────────────────┴─▶ localhost:8080 ─▶ Ingress (ingress-nginx)
+                                                          └─▶ Service api ─▶ Deployment api (2 pods)
+                                                                                 └─▶ Service postgres ─▶ StatefulSet postgres + PVC
+                                        Job migrate (alembic upgrade head) ─▶ postgres
+                                        Job seed (kind only)               ─▶ postgres
+```
+
+### 14.1 Image
+
+- `Dockerfile` at the repository root, multi-stage:
+  - build stage: `python:3.12-slim` with uv; `uv sync --frozen --no-dev` into a virtualenv;
+  - runtime stage: `python:3.12-slim`, copies the virtualenv plus `app/`, `migrations/`, `alembic.ini` and `scripts/`. Not included: `tests/`, `mcp_server/`, `docs/`, `.git`, any `.env*` file (enforced by `.dockerignore`).
+- Runs as a non-root user (fixed UID, e.g. 10001). No secrets or database URL baked into the image.
+- Default command: `uvicorn app.main:app --host 0.0.0.0 --port 8000`, one process per container; scale with replicas, not workers. Uvicorn handles `SIGTERM` for graceful shutdown.
+- The same image runs the API, the migrate Job (`alembic upgrade head`) and the seed Job (`python -m scripts.seed --no-env-file`), so a release is one image tag.
+- **Multi-architecture:** the image must build for `linux/amd64` and `linux/arm64` (Oracle Cloud's free tier uses Arm). `make image` builds for the local architecture; `make image-multiarch` uses `docker buildx` for both and pushes only when `REGISTRY` is set.
+- Tags: the short git SHA (plus `latest` locally only). Manifests never reference `latest`.
+
+### 14.2 Application changes
+
+- **Readiness endpoint:** `GET /health/ready` (also under `/api/v1`, no auth) runs `SELECT 1` through the normal session dependency. 200 `{ "status": "ready" }` when the database answers; 503 with error code `database_unavailable` when it does not, without exception details. `GET /health` stays a liveness check that does not touch the database.
+- **Seed without a file:** `scripts.seed` accepts `--no-env-file`, which skips writing `.env.local` (the container filesystem is read-only). Raw keys are still printed once, to stdout, so in kind they appear in the seed Job's logs.
+- Nothing else in the app changes: configuration already comes from `ORDER_OPS_*` environment variables, and logs already go to stderr as JSON.
+
+### 14.3 Manifests
+
+Plain YAML with Kustomize (built into `kubectl`, `kubectl apply -k`). No Helm chart.
+
+```
+deploy/
+├── kind/
+│   └── cluster.yaml          # one node, ingress-ready label, port 80 → host 8080
+└── k8s/
+    ├── base/                 # environment-neutral
+    │   ├── kustomization.yaml
+    │   ├── namespace.yaml    # order-ops
+    │   ├── postgres.yaml     # StatefulSet, headless Service, volumeClaimTemplate
+    │   ├── api.yaml          # Deployment, Service (ClusterIP)
+    │   ├── ingress.yaml      # path-based: / → api
+    │   ├── migrate-job.yaml
+    │   └── configmap.yaml    # ORDER_OPS_LOG_LEVEL, ORDER_OPS_API_PREFIX
+    └── overlays/
+        ├── kind/             # local image tag, seed Job, generated dev Secret, small PVC
+        └── oracle/           # Phase 9
+```
+
+Rules for `base/` (so overlays only change environment details):
+- **No environment-specific values:** no image registry, storage class, host name, TLS or replica count beyond a default.
+- **Secrets are not committed.** The kind overlay generates a dev Secret with Kustomize's `secretGenerator` from a git-ignored `deploy/k8s/overlays/kind/secret.env`, created by `make kind-secret` with random passwords if missing. The Secret holds `POSTGRES_PASSWORD` and `ORDER_OPS_DATABASE_URL`.
+- **API Deployment:**
+  - 2 replicas;
+  - `readinessProbe` on `/health/ready`, `livenessProbe` on `/health`;
+  - resources: requests 100m CPU / 128Mi, limits 500m CPU / 256Mi;
+  - `securityContext`: `runAsNonRoot`, `readOnlyRootFilesystem`, `allowPrivilegeEscalation: false`, all capabilities dropped;
+  - rolling update with `maxUnavailable: 0`.
+- **PostgreSQL:**
+  - `postgres:16` StatefulSet, 1 replica, data on a PVC (1Gi in kind);
+  - readiness `pg_isready`;
+  - reachable only inside the cluster: no Ingress, no NodePort.
+- **Migrations run as a Job, not an initContainer.** One run per release, not one per pod, so replicas never race on the schema. `make kind-deploy` applies the manifests, waits for Postgres, runs the migrate Job to completion, then waits for the API rollout. A failed migration stops the deploy, and the old pods keep serving.
+- **Seed Job** exists only in the kind overlay and is started on demand (`make kind-seed`). It must never be part of a cloud overlay.
+
+### 14.4 Local cluster (kind)
+
+- **Requirements:** Docker, `kind`, `kubectl`. On Windows: `winget install Kubernetes.kind`; kubectl ships with Docker Desktop.
+- **Ingress:** ingress-nginx, installed from its pinned kind manifest by `make kind-up`.
+- **Address:** the API is served at `http://localhost:8080/api/v1`. Port 8080, because 8000 is `make run` and 80 is often taken on Windows. The port is configurable as `KIND_HTTP_PORT`, applied when the cluster is created. The address is path-based on `localhost`, not a `*.localhost` host name, which Windows does not resolve for non-browser clients such as the MCP server.
+- **Pointing the MCP server at the cluster:** set `ORDER_OPS_API_URL=http://localhost:8080/api/v1` and an agent key from the seed Job's logs. The README shows how.
+- **Room for more apps:** other apps (e.g. a separate static web game) can later be added to the same cluster in their own namespace with their own Ingress paths. That work belongs to those projects, not this repository.
+
+### 14.5 Oracle Cloud (Phase 9, outline only)
+
+To be refined before Phase 9 starts, because the free tier has changed recently (see the README notes at that time). Expected differences, all in `overlays/oracle/`:
+- **Image:** pulled from a registry (OCIR or GHCR) with an `imagePullSecret`; multi-arch image required.
+- **Storage:** the OCI block-volume storage class.
+- **Ingress:** a host name, TLS via cert-manager and Let's Encrypt, and rate limiting on the Ingress. `/docs` is reachable only if explicitly enabled.
+- **Secrets:** created out of band (`kubectl create secret` or OCI Vault), never from a file in the repository.
+- **Backups:** a `CronJob` running `pg_dump` to object storage.
+- **No seed Job.**
+- **Cluster:** OKE, or k3s on a single Arm VM if OKE is not available on the free tier. Decide in Phase 9.
