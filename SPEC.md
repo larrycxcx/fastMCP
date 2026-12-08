@@ -349,6 +349,7 @@ Must-have tests:
 - `make run` — start the API with reload on port 8000
 - `make test` — run tests with coverage
 - `make lint` — ruff + mypy
+- `make mcp-docs` — regenerate `docs/mcp-tools.md` from the server's `tools/list`, `resources/list` and `prompts/list` (committed; a test fails when it is stale, so tool description changes show up in review)
 - `make mcp-inspect` — open the MCP Inspector against the server, using `ORDER_OPS_DEBUG_API_KEY` from `.env.local` as the server's `ORDER_OPS_API_KEY` (fails with a clear message if it is missing)
 
 README must include: what the project shows, the architecture diagram, setup steps, example `curl` calls, how to connect the MCP server to Claude Code, example prompts, design decisions and trade-offs, and security notes.

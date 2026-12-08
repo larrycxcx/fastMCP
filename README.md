@@ -208,6 +208,11 @@ debugging calls can be told apart from real use (see [MCP usage log](#mcp-usage-
 | `change_order_status` | Two steps: `confirm=false` returns a preview and writes nothing; `confirm=true` applies it |
 | `mark_erp_synced` | Idempotent; records the ERP reference |
 
+The full reference, generated from what the server actually advertises (descriptions,
+parameters, hints), is in [docs/mcp-tools.md](docs/mcp-tools.md). Run `make mcp-docs` after
+changing a tool; `make test` fails while that file is stale, so every change to what the model
+reads shows up in the pull request diff.
+
 Every tool also takes an optional `reason`: one sentence in which the agent restates what the
 user asked for. It is only recorded in the usage log.
 
