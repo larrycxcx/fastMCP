@@ -187,3 +187,21 @@ def test_main_prints_new_keys_then_nothing(
     assert env_path.exists()
     assert "no new keys" in second_output
     assert "Customers created: 0, orders created: 0, ERP records created: 0" in second_output
+
+
+def test_main_without_env_file_prints_keys_only(
+    db_session: Session,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    env_path = tmp_path / ".env.local"
+    monkeypatch.setattr(seed_module, "get_session_factory", lambda: lambda: db_session)
+    monkeypatch.setattr(seed_module, "ENV_LOCAL_PATH", env_path)
+
+    assert seed_module.main(["--no-env-file"]) == 0
+
+    output = capsys.readouterr().out
+    assert output.count("_API_KEY=oo_") == 8
+    assert "not written to a file" in output
+    assert not env_path.exists()

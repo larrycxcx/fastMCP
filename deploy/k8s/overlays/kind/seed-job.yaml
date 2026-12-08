@@ -1,0 +1,40 @@
+# Demo data for the local cluster only; never part of a cloud overlay. Not listed in
+# kustomization.yaml: `make kind-seed` applies it on demand, and the raw API keys appear once in
+# its logs (the container cannot write .env.local).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: seed
+  namespace: order-ops
+  labels:
+    app.kubernetes.io/part-of: order-ops
+spec:
+  backoffLimit: 1
+  activeDeadlineSeconds: 300
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: seed
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: seed
+          image: order-ops-api:dev
+          command: ["python", "-m", "scripts.seed", "--no-env-file"]
+          env:
+            - name: ORDER_OPS_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: order-ops-secrets
+                  key: ORDER_OPS_DATABASE_URL
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

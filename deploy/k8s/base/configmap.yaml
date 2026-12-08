@@ -1,0 +1,9 @@
+# Non-secret settings for the API (ORDER_OPS_* variables, see app/config.py).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: api-config
+  namespace: order-ops
+data:
+  ORDER_OPS_LOG_LEVEL: INFO
+  ORDER_OPS_API_PREFIX: /api/v1

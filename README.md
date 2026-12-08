@@ -17,8 +17,11 @@ What it shows:
   confirmation for status changes, compact and capped tool output.
 - **Observability for agents**: a usage log of every MCP tool call, linked to the API requests
   and audit rows it caused.
-- **Testing**: 250 tests against a real PostgreSQL database, ~99% coverage, ruff and strict mypy,
-  GitHub Actions CI.
+- **Testing**: about 270 tests against a real PostgreSQL database, ~99% coverage, ruff and
+  strict mypy, GitHub Actions CI.
+- **Containers and Kubernetes**: a multi-arch, non-root image; Kustomize manifests with probes,
+  resource limits and locked-down pods; migrations as a Job; Gateway API with Envoy Gateway; a
+  local kind cluster built by `make`, and the same deployment smoke-tested in CI.
 
 More detail:
 
@@ -100,7 +103,7 @@ drops and rebuilds its schema, and refuses to touch a database whose name does n
 
 ## Using the API
 
-Every endpoint except `/health` needs `Authorization: Bearer <key>`. The examples use the
+Every endpoint except `/health` and `/health/ready` needs `Authorization: Bearer <key>`. The examples use the
 acme admin key from `.env.local`:
 
 ```bash
@@ -242,6 +245,61 @@ With the seed data:
 - *"Mark order SHOP-1001 as fulfilled."* Shows a preview (`paid → fulfilled for SHOP-1001,
   total ... CAD`) and waits for your confirmation.
 - *"Refund SHOP-1001."* Explains that the agent key is not allowed to refund.
+
+## Running on Kubernetes (kind)
+
+The same API and PostgreSQL can run in a local [kind](https://kind.sigs.k8s.io/) cluster. The MCP
+server is not deployed: it stays a local stdio process and calls the cluster over HTTP.
+
+```
+Claude Code + mcp_server ──▶ localhost:8088 ──▶ Envoy Gateway ──▶ api (2 pods) ──▶ postgres + PVC
+                                                  migrate Job, seed Job ──────────▶ postgres
+```
+
+Requirements: Docker, [kind](https://kind.sigs.k8s.io/docs/user/quick-start/#installation)
+(`winget install Kubernetes.kind` on Windows) and kubectl (included with Docker Desktop).
+
+```bash
+make kind-up       # cluster "order-ops" plus Envoy Gateway (Gateway API)
+make kind-secret   # random dev passwords in deploy/k8s/overlays/kind/secret.env (git-ignored)
+make kind-deploy   # build the image, load it, apply, run migrations, wait for the rollout
+make kind-seed     # demo data; prints the new API keys once
+curl http://localhost:8088/health/ready
+make kind-down     # delete the cluster
+```
+
+- **Keys:** the seed Job runs in a read-only container, so it cannot write `.env.local`; the keys
+  appear once in `make kind-seed`'s output (the Job's logs). They are different from the keys of
+  the Docker Compose database.
+- **Using the MCP server against the cluster:** start Claude Code (or `make mcp-inspect`) from a
+  shell where the cluster's URL and an agent key override `.env.local`:
+
+  ```powershell
+  $env:ORDER_OPS_API_URL = "http://localhost:8088/api/v1"
+  $env:ORDER_OPS_API_KEY = "<ACME_AGENT_API_KEY from make kind-seed>"
+  ```
+
+- **Port:** 8088 by default (8080 is often taken by local Java services). Change it with
+  `make kind-up KIND_HTTP_PORT=9090`; it is fixed when the cluster is created.
+- **Updating:** run `make kind-deploy` again. Each build gets a new tag (the git SHA, plus a
+  timestamp for uncommitted changes), so the API rolls out one pod at a time with no downtime.
+- **Manifests:** `deploy/k8s/base` is environment-neutral; `deploy/k8s/overlays/kind` adds the
+  image tag, the dev Secret and the node port for the Gateway. A later cloud overlay only changes
+  those details (SPEC §14.5).
+- **When something is wrong:**
+
+  ```bash
+  kubectl --context kind-order-ops -n order-ops get pods
+  kubectl --context kind-order-ops -n order-ops describe pod <name>   # events: probes, pulls
+  kubectl --context kind-order-ops -n order-ops logs deploy/api       # JSON request logs
+  kubectl --context kind-order-ops -n order-ops logs job/migrate
+  kubectl --context kind-order-ops get gateway,httproute -A
+  ```
+
+  If `kind`'s path is not picked up yet after installing it, pass it: `make kind-up KIND=<path>`.
+
+`make image-multiarch` builds the image for `linux/amd64` and `linux/arm64` (Arm is what Oracle
+Cloud's free tier uses); with `REGISTRY=...` it also pushes.
 
 ## Design decisions and trade-offs
 

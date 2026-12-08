@@ -190,6 +190,50 @@ rejects those with 403, and no tool offers them. Items, currency and customer ca
 | Record MCP tool calls | no | no | no | yes |
 | Read the MCP usage log | yes | no | no | no |
 
+## Deployment on Kubernetes
+
+Phase 8 runs the API and PostgreSQL in a local kind cluster; the MCP server stays on the user's
+machine (see the README and SPEC §14).
+
+```mermaid
+flowchart TB
+    subgraph host ["Developer machine"]
+        claude["Claude Code + mcp_server (stdio)"]
+        curl["curl / browser"]
+    end
+    subgraph cluster ["kind cluster"]
+        subgraph egs ["namespace envoy-gateway-system"]
+            envoy["Envoy proxy<br/>NodePort 30080"]
+        end
+        subgraph ns ["namespace order-ops"]
+            gw["Gateway + HTTPRoute"]
+            svc["Service api"]
+            api["Deployment api, 2 pods<br/>readiness /health/ready<br/>liveness /health"]
+            pgsvc["Service postgres (headless)"]
+            pg[("StatefulSet postgres<br/>PVC 1Gi")]
+            mig["Job migrate<br/>alembic upgrade head"]
+            seed["Job seed (kind only)"]
+            sec["Secret order-ops-secrets"]
+            cm["ConfigMap api-config"]
+        end
+    end
+    claude -- "localhost:8088" --> envoy
+    curl -- "localhost:8088" --> envoy
+    gw -. "configures" .-> envoy
+    envoy --> svc --> api --> pgsvc --> pg
+    mig --> pgsvc
+    seed --> pgsvc
+    sec -.-> api
+    sec -.-> pg
+    sec -.-> mig
+    cm -.-> api
+```
+
+`make kind-deploy` builds the image, loads it into the cluster, applies the kind overlay with the
+new image tag, waits for the migrate Job and then for the rollout. Rolling updates keep both pods
+serving (`maxUnavailable: 0`, a short `preStop` pause), and the Postgres data survives pod restarts
+on its PersistentVolumeClaim.
+
 ## Delivery pipeline
 
 ```mermaid
@@ -197,7 +241,8 @@ flowchart LR
     dev["Local: make lint, make test<br/>Docker Postgres"] --> push["git push"]
     push --> ci["GitHub Actions<br/>ubuntu-latest + postgres:16 service"]
     ci --> lint["ruff check, ruff format --check,<br/>mypy strict"]
-    ci --> test["pytest against real PostgreSQL<br/>migrations, coverage,<br/>MCP contract snapshot"]
+    ci --> test["pytest against real PostgreSQL<br/>migrations, coverage,<br/>MCP contract snapshot,<br/>manifest rules"]
+    ci --> smoke["deploy-smoke: kind cluster,<br/>make kind-up / kind-deploy / kind-seed,<br/>requests through the Gateway"]
 ```
 
 The MCP tool reference ([mcp-tools.md](mcp-tools.md)) is generated from what the server

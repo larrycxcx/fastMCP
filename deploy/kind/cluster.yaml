@@ -1,0 +1,13 @@
+# Local cluster for Phase 8 (SPEC §14.4). `make kind-up` creates it.
+# Envoy Gateway's Service is pinned to node port 30080 (overlays/kind/envoy-proxy.yaml); this maps
+# it to the host. The host port is KIND_HTTP_PORT (default 8088); the Makefile rewrites the line.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: order-ops
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      - containerPort: 30080
+        hostPort: 8088
+        listenAddress: "127.0.0.1"  # only reachable from this machine
+        protocol: TCP

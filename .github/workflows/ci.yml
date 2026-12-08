@@ -29,4 +29,37 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - run: uv sync
       - run: make lint
-      - run: make test
+      - run: make test  # includes rendering the Kustomize overlay (kubectl ships with the runner)
+
+  # Deploys to a throwaway kind cluster with the same make targets used locally (SPEC §14).
+  deploy-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      KIND_VERSION: v0.33.0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Install kind
+        run: |
+          curl -fsSLo kind "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-amd64"
+          sudo install -m 0755 kind /usr/local/bin/kind
+      - run: make kind-up
+      - run: make kind-deploy
+      - name: Seed (keys go to a file, not to the public log)
+        run: make kind-seed > "$RUNNER_TEMP/seed.log"
+      - name: Check through the Gateway
+        run: |
+          curl -fsS http://localhost:8088/health/ready
+          key=$(grep '^ACME_VIEWER_API_KEY=' "$RUNNER_TEMP/seed.log" | cut -d= -f2-)
+          echo "::add-mask::$key"
+          curl -fsS -H "Authorization: Bearer $key" "http://localhost:8088/api/v1/orders?limit=1" \
+            | grep -q '"items"'
+          echo "Authenticated request through the Gateway succeeded."
+      - name: Diagnostics on failure
+        if: failure()
+        run: |
+          kubectl --context kind-order-ops get pods -A -o wide
+          kubectl --context kind-order-ops -n order-ops describe pods
+          kubectl --context kind-order-ops -n order-ops logs -l 'app.kubernetes.io/name in (api,postgres,migrate,seed)' --all-containers --tail=100 --prefix
+          kubectl --context kind-order-ops get gateway,httproute -A -o yaml

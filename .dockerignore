@@ -1,0 +1,15 @@
+# Only what the Dockerfile copies is needed; keep everything else, and every secret, out of the
+# build context.
+*
+!pyproject.toml
+!uv.lock
+!alembic.ini
+!migrations/
+!app/
+!scripts/
+
+# Never, even inside the allowed folders.
+**/__pycache__/
+**/*.py[cod]
+**/.env
+**/.env.*

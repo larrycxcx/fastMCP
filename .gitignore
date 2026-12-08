@@ -9,3 +9,8 @@ coverage.xml
 htmlcov/
 .env
 .env.local
+
+# Dev Secret for the kind overlay (make kind-secret)
+deploy/k8s/overlays/kind/secret.env
+# kind config rendered by make kind-up
+.kind-cluster.yaml

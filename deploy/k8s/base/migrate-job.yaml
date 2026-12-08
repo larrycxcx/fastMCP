@@ -1,0 +1,47 @@
+# Runs `alembic upgrade head` once per release (not per pod, so replicas never race on the
+# schema). `make kind-deploy` deletes the previous run first: a Job cannot be changed in place.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: migrate
+  namespace: order-ops
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: migrate
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: wait-for-postgres  # apply creates everything at once; wait for the database
+          image: postgres:16
+          command: ["sh", "-c", "until pg_isready -h postgres -p 5432 -t 2; do sleep 2; done"]
+          securityContext:
+            runAsUser: 999
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      containers:
+        - name: migrate
+          image: order-ops-api
+          command: ["alembic", "upgrade", "head"]
+          env:
+            - name: ORDER_OPS_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: order-ops-secrets
+                  key: ORDER_OPS_DATABASE_URL
+          securityContext:
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

@@ -36,3 +36,24 @@ def test_postgres_test_database_is_reachable(pg_engine: Engine) -> None:
         version = conn.execute(text("SHOW server_version")).scalar_one()
 
     assert str(version).startswith("16")
+
+
+@pytest.mark.parametrize(
+    ("url", "connect_args"),
+    [
+        (
+            "postgresql+psycopg://u:p@db.example/app",
+            {"connect_timeout": db.CONNECT_TIMEOUT_SECONDS},
+        ),
+        ("sqlite://", {}),  # the timeout is a PostgreSQL driver option
+    ],
+)
+def test_build_engine_sets_a_connect_timeout_for_postgres(
+    monkeypatch: pytest.MonkeyPatch, url: str, connect_args: dict[str, int]
+) -> None:
+    seen: dict[str, object] = {}
+    monkeypatch.setattr(db, "create_engine", lambda _url, **kwargs: seen.update(kwargs))
+
+    db.build_engine(url)
+
+    assert seen == {"pool_pre_ping": True, "connect_args": connect_args}

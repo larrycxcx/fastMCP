@@ -25,6 +25,10 @@ Contents:
 - **Engineering:** [17](#17-tests-run-against-real-postgresql) ·
   [18](#18-the-mcp-tool-list-is-a-checked-contract) ·
   [19](#19-synchronous-sqlalchemy)
+- **Deployment:** [20](#20-migrations-run-as-a-job-not-an-initcontainer) ·
+  [21](#21-separate-liveness-and-readiness-probes) ·
+  [22](#22-secrets-stay-out-of-the-image-and-the-repository) ·
+  [23](#23-gateway-api-with-envoy-gateway-not-ingress-nginx)
 - [What would change at larger scale](#what-would-change-at-larger-scale)
 
 ---
@@ -256,6 +260,64 @@ in a thread pool.
 bottleneck. The MCP server, which waits on HTTP, is fully async.
 
 ---
+
+## Deployment
+
+### 20. Migrations run as a Job, not an initContainer
+
+**Decision.** `alembic upgrade head` runs once per release as a Kubernetes Job. `make kind-deploy`
+waits for it to complete before waiting for the API rollout; a failed migration stops the deploy
+and the old pods keep serving.
+
+**Alternative.** An initContainer in the API Deployment is simpler to wire up, but it runs in
+every pod: with two replicas, two migrations start at once, and every restart or scale-up runs
+the migration again.
+
+**Cost.** Apply creates the Job and the new API pods together, so on the very first deploy the
+API can be ready before the tables exist. In steady state migrations must stay
+backward-compatible (add first, remove later), because old and new pods run side by side during a
+rollout.
+
+### 21. Separate liveness and readiness probes
+
+**Decision.** `/health` (liveness) only says the process answers. `/health/ready` (readiness) also
+runs `SELECT 1` and returns 503 when the database is unreachable. The database driver has a
+5-second connect timeout.
+
+**Why.** If liveness checked the database, a database outage would make Kubernetes restart every
+API pod over and over, which fixes nothing. With the split, pods stay up and simply stop receiving
+traffic until the database is back. The connect timeout keeps a silent database host from tying up
+worker threads in requests and probes.
+
+**Detail.** The readiness response and log carry only the error type, never the driver message,
+which can contain host and user names.
+
+### 22. Secrets stay out of the image and the repository
+
+**Decision.** The image contains no configuration or secrets (`.dockerignore` denies everything
+by default). The database URL and password come from a Kubernetes Secret. For kind, `make
+kind-secret` writes random passwords to a git-ignored file that Kustomize turns into the Secret; a
+cloud environment creates its Secret out of band.
+
+**Why.** One image can then be promoted from local to cloud unchanged, and nothing secret is
+ever committed or baked into a layer that anyone pulling the image could read.
+
+**Also.** Pods run as a fixed non-root user with a read-only filesystem, no Linux capabilities and
+no service account token, because the API never talks to the Kubernetes API.
+
+### 23. Gateway API with Envoy Gateway, not ingress-nginx
+
+**Decision.** Traffic enters through a Gateway API `Gateway` and `HTTPRoute`, implemented by Envoy
+Gateway. The base manifests describe only the route; how the Gateway is exposed is an overlay
+decision (a node port on kind, a cloud load balancer later).
+
+**Why.** The Kubernetes project retired ingress-nginx in March 2026 (no more releases or security
+fixes) and recommends Gateway API. Gateway API also separates roles: the platform owns the
+`Gateway`, each app owns its `HTTPRoute`s, which is how a second app could share the cluster.
+
+**Cost.** More moving parts than a single Ingress object, and a newer API with fewer examples. On
+kind, the Envoy Service's node port has to be pinned with a patch because there is no dedicated
+field for it.
 
 ## What would change at larger scale
 

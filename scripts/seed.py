@@ -17,8 +17,10 @@ still paid in the ERP) and 1 record missing in the app. They are created once pe
 Usage: ``python -m scripts.seed`` (or ``make seed``).
 """
 
+import argparse
 import random
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -326,8 +328,20 @@ def write_env_local(path: Path, new_keys: list[NewKey]) -> None:
     path.write_text("\n".join(kept) + "\n", encoding="utf-8")
 
 
-def main() -> int:
+def parse_args(argv: Sequence[str]) -> argparse.Namespace:
+    """Command-line options."""
+    parser = argparse.ArgumentParser(prog="python -m scripts.seed", description=__doc__)
+    parser.add_argument(
+        "--no-env-file",
+        action="store_true",
+        help="print new keys but do not write .env.local (e.g. in a read-only container)",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] = ()) -> int:
     """Seed the configured database and report what was created."""
+    args = parse_args(argv)
     with get_session_factory()() as db:
         result = seed(db)
 
@@ -339,12 +353,15 @@ def main() -> int:
         print("API keys already present; no new keys created.")
         return 0
 
-    write_env_local(ENV_LOCAL_PATH, result.new_keys)
-    print("Created API keys (shown once; also written to .env.local):")
+    if args.no_env_file:
+        print("Created API keys (shown once; not written to a file):")
+    else:
+        write_env_local(ENV_LOCAL_PATH, result.new_keys)
+        print("Created API keys (shown once; also written to .env.local):")
     for key in result.new_keys:
         print(f"  {key.env_var}={key.raw_key}")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))
