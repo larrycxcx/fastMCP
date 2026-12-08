@@ -51,7 +51,9 @@ jobs:
       - name: Check through the Gateway
         run: |
           curl -fsS http://localhost:8088/health/ready
-          key=$(grep '^ACME_VIEWER_API_KEY=' "$RUNNER_TEMP/seed.log" | cut -d= -f2-)
+          # The seed prints indented "  NAME=value" lines.
+          key=$(sed -n 's/^[[:space:]]*ACME_VIEWER_API_KEY=//p' "$RUNNER_TEMP/seed.log")
+          if [ -z "$key" ]; then echo "No ACME_VIEWER_API_KEY in the seed output" >&2; exit 1; fi
           echo "::add-mask::$key"
           curl -fsS -H "Authorization: Bearer $key" "http://localhost:8088/api/v1/orders?limit=1" \
             | grep -q '"items"'
