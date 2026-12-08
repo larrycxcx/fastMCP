@@ -6,7 +6,9 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from fastmcp.exceptions import ToolError
+from sqlalchemy.orm import Session
 
+from app.db import get_db
 from mcp_server.api_client import DEFAULT_TIMEOUT, ApiError, OrderOpsClient
 
 pytestmark = pytest.mark.anyio
@@ -140,8 +142,9 @@ async def test_requests_carry_auth_and_quote_path_segments() -> None:
     assert dict(seen[1].url.params) == {"status": "paid", "limit": "5"}
 
 
-async def test_retry_against_the_real_app(app: FastAPI) -> None:
+async def test_retry_against_the_real_app(app: FastAPI, db_session: Session) -> None:
     """The first two calls fail with 503 before reaching the real FastAPI app."""
+    app.dependency_overrides[get_db] = lambda: db_session  # the test database, not the dev one
     inner = httpx.ASGITransport(app=app)
     calls = 0
 
