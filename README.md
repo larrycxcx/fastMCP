@@ -17,16 +17,27 @@ What it shows:
   confirmation for status changes, compact and capped tool output.
 - **Observability for agents**: a usage log of every MCP tool call, linked to the API requests
   and audit rows it caused.
-- **Testing**: about 240 tests against a real PostgreSQL database, ~99% coverage, ruff and strict mypy.
+- **Testing**: 250 tests against a real PostgreSQL database, ~99% coverage, ruff and strict mypy,
+  GitHub Actions CI.
 
-`SPEC.md` is the full specification.
+More detail:
+
+- [docs/architecture.md](docs/architecture.md): diagrams of the system, an agent write end to end,
+  the usage log links, the data model and status rules.
+- [docs/design-decisions.md](docs/design-decisions.md): why it is built this way, alternatives and
+  costs.
+- [docs/mcp-tools.md](docs/mcp-tools.md): the tools, resources and prompt, exactly as an MCP
+  client receives them.
+- [SPEC.md](SPEC.md): the full specification.
 
 ## Architecture
 
-```
-Claude Code ──MCP (stdio)──▶ mcp_server ──HTTP + API key──▶ FastAPI app ──▶ PostgreSQL
-                             (tool layer)                    (business logic,
-                                                              validation, auth)
+```mermaid
+flowchart LR
+    client["MCP client<br/>(Claude Code)"] -- "MCP over stdio" --> mcp["mcp_server<br/>thin tool layer"]
+    mcp -- "HTTP + agent API key" --> api["FastAPI app<br/>auth, validation,<br/>business rules, audit"]
+    other["Other integrations"] -- "HTTP + API key" --> api
+    api --> db[("PostgreSQL")]
 ```
 
 - **All business rules and access control live in the FastAPI app.** The MCP server is a thin
@@ -233,6 +244,9 @@ With the seed data:
 - *"Refund SHOP-1001."* Explains that the agent key is not allowed to refund.
 
 ## Design decisions and trade-offs
+
+The short version; [docs/design-decisions.md](docs/design-decisions.md) has the reasoning,
+alternatives and costs for each.
 
 - **MCP over REST, not over the database.** The MCP server is an HTTP client of the API, so
   authorization, validation and auditing are enforced in one place. The cost is one extra hop
