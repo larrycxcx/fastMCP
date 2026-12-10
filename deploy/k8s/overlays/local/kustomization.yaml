@@ -1,0 +1,26 @@
+# Local and CI clusters of the shared platform (SPEC §14.4). `make deploy` renders this, replaces
+# the image `order-ops-api:dev` with the image it just pushed ($(REGISTRY)/order-ops-api:<git sha>)
+# and applies the result.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+images:
+  - name: order-ops-api
+    newTag: dev
+secretGenerator:
+  # Created by `make deploy-secret` (scripts/deploy_secret.py) with a random password; git-ignored.
+  - name: order-ops-secrets
+    namespace: order-ops
+    envs:
+      - secret.env
+    options:
+      disableNameSuffixHash: true  # the seed Job, applied on its own, refers to it by name
+patches:
+  - target:
+      kind: HTTPRoute
+      name: api
+    patch: |-
+      - op: add
+        path: /spec/hostnames
+        value: ["order-ops.localhost"]

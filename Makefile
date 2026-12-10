@@ -1,22 +1,24 @@
 # Common developer commands. Requires uv (https://docs.astral.sh/uv/) and Docker.
 UV ?= uv
 
-# Container image and local Kubernetes (SPEC §14). kind and kubectl can be given full paths.
-KIND ?= kind
+# Container image and Kubernetes on the shared platform (SPEC §14). The cluster and its gateway
+# come from the platform repository (`make up` there). kubectl can be given a full path.
 KUBECTL ?= kubectl
-KIND_CLUSTER ?= order-ops
-KIND_HTTP_PORT ?= 8088
-ENVOY_GATEWAY_VERSION ?= v1.10.0
-IMAGE ?= order-ops-api
+CONTEXT ?= k3d-apps
+OVERLAY ?= local
+# The platform's local registry; in the cloud, e.g. REGISTRY=ghcr.io/<owner>.
+REGISTRY ?= localhost:5005
+HOST_HTTP_PORT ?= 8088
+IMAGE = $(REGISTRY)/order-ops-api
 # The git SHA; uncommitted changes add a timestamp so every build gets a new tag and rolls out.
 TAG := $(shell git rev-parse --short HEAD)$(shell git diff --quiet HEAD -- 2>/dev/null || echo -dirty-$$(date +%s))
-KCTL = $(KUBECTL) --context kind-$(KIND_CLUSTER)
-KIND_OVERLAY = deploy/k8s/overlays/kind
-# kind's config with KIND_HTTP_PORT filled in; rewritten on every `make kind-up`, git-ignored.
-KIND_CONFIG = .kind-cluster.yaml
+KCTL = $(KUBECTL) --context $(CONTEXT)
+OVERLAY_DIR = deploy/k8s/overlays/$(OVERLAY)
+# Manifests name the image order-ops-api:dev; make replaces it with the image it just pushed.
+IMAGE_PLACEHOLDER = order-ops-api:dev
 
 .PHONY: help install up down migrate seed run test lint format mcp-inspect mcp-docs \
-	image image-multiarch kind-up kind-down kind-secret kind-deploy kind-seed
+	image image-multiarch deploy-secret deploy deploy-seed undeploy status
 
 help:
 	@echo "install  - install dependencies into .venv"
@@ -29,12 +31,13 @@ help:
 	@echo "format   - apply ruff fixes and formatting"
 	@echo "mcp-inspect - open the MCP Inspector against the MCP server (needs Node.js 22+)"
 	@echo "mcp-docs - regenerate docs/mcp-tools.md from the MCP server's tool list"
-	@echo "image    - build the API image for this machine, tagged with the git SHA"
-	@echo "image-multiarch - build for linux/amd64 and linux/arm64 (pushes if REGISTRY is set)"
-	@echo "kind-up/kind-down - create/delete the local kind cluster with Envoy Gateway"
-	@echo "kind-secret - create the git-ignored dev Secret file (random passwords) if missing"
-	@echo "kind-deploy - build, load and deploy to kind, run migrations, wait for the rollout"
-	@echo "kind-seed   - load demo data in kind and print the new API keys (once)"
+	@echo "image    - build the API image for this machine as REGISTRY/order-ops-api:<git sha>"
+	@echo "image-multiarch - build for linux/amd64 and linux/arm64 and push to REGISTRY"
+	@echo "deploy-secret - create the git-ignored local Secret file (random password) if missing"
+	@echo "deploy   - build, push, apply OVERLAY to CONTEXT, run migrations, wait for the rollout"
+	@echo "deploy-seed - load demo data (local overlay only) and print the new API keys (once)"
+	@echo "undeploy - delete the order-ops namespace, database included"
+	@echo "status   - pods, route and recent events of the order-ops namespace"
 
 install:
 	$(UV) sync
@@ -77,16 +80,14 @@ mcp-inspect:
 mcp-docs:
 	$(UV) run python -m scripts.mcp_docs
 
-# --- Container image and local Kubernetes (SPEC §14) -------------------------------------------
+# --- Container image and Kubernetes on the shared platform (SPEC §14) ---------------------------
 
 image:
 	docker build -t $(IMAGE):$(TAG) .
 
-# Both architectures (Oracle Cloud's free tier is Arm). Without REGISTRY the result stays in the
-# local image store; with it, e.g. REGISTRY=ghcr.io/<user>, the image is pushed.
+# Both architectures (Oracle Cloud's free tier is Arm), pushed to REGISTRY.
 image-multiarch:
-	docker buildx build --platform linux/amd64,linux/arm64 \
-		-t $(if $(REGISTRY),$(REGISTRY)/)$(IMAGE):$(TAG) $(if $(REGISTRY),--push,--load) .
+	docker buildx build --platform linux/amd64,linux/arm64 -t $(IMAGE):$(TAG) --push .
 
 # Waits for Job $(1) to finish; on failure prints its logs and stops make.
 define wait_for_job
@@ -104,38 +105,40 @@ define wait_for_job
 	echo "Job $(1) did not finish in time."; exit 1
 endef
 
-kind-up:
-	@if $(KIND) get clusters | grep -qx "$(KIND_CLUSTER)"; then \
-		echo "Cluster $(KIND_CLUSTER) already exists."; \
-	else \
-		sed 's/hostPort: 8088/hostPort: $(KIND_HTTP_PORT)/' deploy/kind/cluster.yaml > $(KIND_CONFIG) \
-		&& $(KIND) create cluster --name $(KIND_CLUSTER) --config $(KIND_CONFIG) --wait 180s; \
-	fi
-	$(KCTL) apply --server-side --force-conflicts \
-		-f https://github.com/envoyproxy/gateway/releases/download/$(ENVOY_GATEWAY_VERSION)/install.yaml
-	$(KCTL) -n envoy-gateway-system wait --for=condition=Available deployment/envoy-gateway --timeout=300s
+deploy-secret:
+	$(UV) run python -m scripts.deploy_secret
 
-kind-down:
-	$(KIND) delete cluster --name $(KIND_CLUSTER)
+# The overlay with the image just built.
+RENDER = $(KUBECTL) kustomize $(OVERLAY_DIR) | sed 's|image: $(IMAGE_PLACEHOLDER)$$|image: $(IMAGE):$(TAG)|'
 
-kind-secret:
-	$(UV) run python -m scripts.kind_secret
-
-# The overlay names the image tag `dev`; it is replaced with the tag built here, so each build
-# rolls out. A Job cannot be changed in place, so the previous migrate run is deleted first.
-kind-deploy: kind-secret image
-	$(KIND) load docker-image $(IMAGE):$(TAG) --name $(KIND_CLUSTER)
+# Only the local overlay has a Secret file; the cloud Secret is created out of band.
+# Two steps: everything but the API Deployment, then (once the migrate Job has succeeded) the
+# Deployment. So the new code never runs on an old schema, a failed migration leaves the old pods
+# serving, and the Job never runs during the rollout (SPEC §14.3, quota).
+# A Job cannot be changed in place, so the previous migrate run is deleted first.
+deploy: $(if $(filter local,$(OVERLAY)),deploy-secret) image
+	docker push -q $(IMAGE):$(TAG)
 	-$(KCTL) -n order-ops delete job migrate --ignore-not-found
-	$(KUBECTL) kustomize $(KIND_OVERLAY) | sed 's|image: $(IMAGE):dev|image: $(IMAGE):$(TAG)|' \
-		| $(KCTL) apply -f -
+	$(RENDER) | $(KCTL) apply -l 'app.kubernetes.io/component!=api' -f -
 	$(call wait_for_job,migrate)
+	$(RENDER) | $(KCTL) apply -f -
 	$(KCTL) -n order-ops rollout status deployment/api --timeout=300s
-	@echo "API: http://localhost:$(KIND_HTTP_PORT)/api/v1 (image $(IMAGE):$(TAG))"
+	@echo "Deployed $(IMAGE):$(TAG) to $(CONTEXT) ($(OVERLAY))."
+	@$(if $(filter local,$(OVERLAY)),echo "API: http://order-ops.localhost:$(HOST_HTTP_PORT)/api/v1")
 
 # Runs with the image the API is running. The raw keys are printed once, from the Job's logs.
-kind-seed:
+deploy-seed:
+	@if [ "$(OVERLAY)" != local ]; then echo "The seed Job exists only in the local overlay."; exit 1; fi
 	-$(KCTL) -n order-ops delete job seed --ignore-not-found
 	@image=$$($(KCTL) -n order-ops get deployment api -o jsonpath='{.spec.template.spec.containers[0].image}'); \
-		sed "s|image: $(IMAGE):dev|image: $$image|" $(KIND_OVERLAY)/seed-job.yaml | $(KCTL) apply -f -
+		sed "s|image: $(IMAGE_PLACEHOLDER)$$|image: $$image|" $(OVERLAY_DIR)/seed-job.yaml | $(KCTL) apply -f -
 	$(call wait_for_job,seed)
 	@$(KCTL) -n order-ops logs job/seed
+
+# Removes this project only; the cluster, the gateway and other namespaces stay.
+undeploy:
+	$(KCTL) delete namespace order-ops --ignore-not-found --wait=true --timeout=180s
+
+status:
+	$(KCTL) -n order-ops get pods,svc,httproute,resourcequota
+	$(KCTL) -n order-ops get events --sort-by=.lastTimestamp | tail -15

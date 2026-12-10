@@ -28,7 +28,8 @@ Contents:
 - **Deployment:** [20](#20-migrations-run-as-a-job-not-an-initcontainer) ·
   [21](#21-separate-liveness-and-readiness-probes) ·
   [22](#22-secrets-stay-out-of-the-image-and-the-repository) ·
-  [23](#23-gateway-api-with-envoy-gateway-not-ingress-nginx)
+  [23](#23-gateway-api-with-envoy-gateway-not-ingress-nginx) ·
+  [24](#24-one-shared-cluster-the-project-owns-only-its-namespace)
 - [What would change at larger scale](#what-would-change-at-larger-scale)
 
 ---
@@ -265,18 +266,22 @@ bottleneck. The MCP server, which waits on HTTP, is fully async.
 
 ### 20. Migrations run as a Job, not an initContainer
 
-**Decision.** `alembic upgrade head` runs once per release as a Kubernetes Job. `make kind-deploy`
-waits for it to complete before waiting for the API rollout; a failed migration stops the deploy
-and the old pods keep serving.
+**Decision.** `alembic upgrade head` runs once per release as a Kubernetes Job. `make deploy`
+applies everything except the API Deployment, waits for the Job to complete, and only then
+applies the Deployment; a failed migration stops the deploy and the old pods keep serving.
 
 **Alternative.** An initContainer in the API Deployment is simpler to wire up, but it runs in
 every pod: with two replicas, two migrations start at once, and every restart or scale-up runs
 the migration again.
 
-**Cost.** Apply creates the Job and the new API pods together, so on the very first deploy the
-API can be ready before the tables exist. In steady state migrations must stay
-backward-compatible (add first, remove later), because old and new pods run side by side during a
-rollout.
+**Cost.** Two apply steps instead of one (the Deployment carries a label that the first step
+leaves out). Migrations must stay backward-compatible (add first, remove later), because the old
+pods keep running on the new schema until the rollout replaces them.
+
+**Also.** Phase 8 applied everything at once, so the Job ran during the rollout. On the shared
+cluster that hit the namespace quota: an old pod still counts while it terminates, and with the
+Job running the next surge pod was refused for a moment. Running the Job first removes that
+overlap as well.
 
 ### 21. Separate liveness and readiness probes
 
@@ -295,9 +300,9 @@ which can contain host and user names.
 ### 22. Secrets stay out of the image and the repository
 
 **Decision.** The image contains no configuration or secrets (`.dockerignore` denies everything
-by default). The database URL and password come from a Kubernetes Secret. For kind, `make
-kind-secret` writes random passwords to a git-ignored file that Kustomize turns into the Secret; a
-cloud environment creates its Secret out of band.
+by default). The database URL and password come from a Kubernetes Secret. Locally, `make
+deploy-secret` writes a random password to a git-ignored file that Kustomize turns into the
+Secret; a cloud environment creates its Secret out of band.
 
 **Why.** One image can then be promoted from local to cloud unchanged, and nothing secret is
 ever committed or baked into a layer that anyone pulling the image could read.
@@ -308,16 +313,35 @@ no service account token, because the API never talks to the Kubernetes API.
 ### 23. Gateway API with Envoy Gateway, not ingress-nginx
 
 **Decision.** Traffic enters through a Gateway API `Gateway` and `HTTPRoute`, implemented by Envoy
-Gateway. The base manifests describe only the route; how the Gateway is exposed is an overlay
-decision (a node port on kind, a cloud load balancer later).
+Gateway. Since Phase 9 the Gateway belongs to the platform repository and is shared by all
+projects; this repository only has its `HTTPRoute`, with its own host name.
 
 **Why.** The Kubernetes project retired ingress-nginx in March 2026 (no more releases or security
 fixes) and recommends Gateway API. Gateway API also separates roles: the platform owns the
 `Gateway`, each app owns its `HTTPRoute`s, which is how a second app could share the cluster.
 
-**Cost.** More moving parts than a single Ingress object, and a newer API with fewer examples. On
-kind, the Envoy Service's node port has to be pinned with a patch because there is no dedicated
-field for it.
+**Cost.** More moving parts than a single Ingress object, and a newer API with fewer examples.
+On Windows, `*.localhost` host names need a hosts-file line for clients that use the system
+resolver (Python), although browsers and curl resolve them on their own.
+
+### 24. One shared cluster, the project owns only its namespace
+
+**Decision.** All projects deploy to one k3d cluster locally (and one k3s cluster in the cloud).
+The platform repository owns the cluster, the registry and the Gateway; this repository owns the
+`order-ops` namespace: its workloads, Secret, quota and HTTPRoute. Tests check that the rendered
+manifests stay in that layer (no Gateway, no NodePort or LoadBalancer Service, no cluster-scoped
+object).
+
+**Alternative.** One cluster per project, as in Phase 8 (kind with its own Envoy Gateway). Simple
+to reason about, but every project repeats the gateway setup and takes its own host port, and the
+cloud, where there will be one small node, would look different from local.
+
+**Why.** Local, CI and cloud now have the same shape and the same k3s version, so moving to the
+cloud only changes the overlay. Removing a project is deleting its namespace.
+
+**Cost.** Projects share one node's CPU and memory, so each namespace needs a ResourceQuota sized
+for its busiest moment, and a broken platform affects every project. Pod Security `restricted`
+on the namespace makes the API server reject any pod that would weaken that fence.
 
 ## What would change at larger scale
 

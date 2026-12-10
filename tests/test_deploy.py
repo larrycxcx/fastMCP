@@ -2,26 +2,32 @@
 
 The Kustomize tests render with ``kubectl kustomize`` and are skipped when kubectl is missing
 (CI has it). They copy ``deploy/k8s`` to a temporary folder with a dummy ``secret.env``, so the
-repository is never written to.
+repository is never written to. Both overlays are checked against the application-layer rules
+of the shared platform (SPEC §14.3).
 """
 
 import re
 import shutil
 import subprocess
 from collections.abc import Iterator
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
 
-from scripts import kind_secret
+from scripts import deploy_secret
 
 ROOT = Path(__file__).resolve().parent.parent
 DEPLOY = ROOT / "deploy"
-KIND_OVERLAY = DEPLOY / "k8s" / "overlays" / "kind"
+LOCAL_OVERLAY = DEPLOY / "k8s" / "overlays" / "local"
 NAMESPACE = "order-ops"
 API_IMAGE = "order-ops-api"
+OVERLAYS = ("local", "cloud")
+HOSTS = {"local": "order-ops.localhost", "cloud": "order-ops.example.com"}
+# Kinds a project may not define on the shared platform (platform SPEC §3.1).
+PLATFORM_KINDS = {"Gateway", "GatewayClass", "EnvoyProxy", "ClusterRole", "ClusterRoleBinding"}
 
 Doc = dict[str, Any]
 
@@ -44,20 +50,23 @@ def k8s_copy(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """``deploy/k8s`` copied to a temporary folder, with a dummy secret file for the overlay."""
     target = tmp_path_factory.mktemp("deploy") / "k8s"
     shutil.copytree(DEPLOY / "k8s", target, ignore=shutil.ignore_patterns("secret.env"))
-    (target / "overlays" / "kind" / "secret.env").write_text(
-        kind_secret.render("dummy-password"), encoding="utf-8"
+    (target / "overlays" / "local" / "secret.env").write_text(
+        deploy_secret.render("dummy-password"), encoding="utf-8"
     )
     return target
 
 
 @pytest.fixture(scope="module")
-def base_docs(k8s_copy: Path) -> list[Doc]:
-    return render(k8s_copy / "base")
+def rendered(k8s_copy: Path) -> dict[str, list[Doc]]:
+    """Both overlays and the base, rendered once."""
+    docs = {name: render(k8s_copy / "overlays" / name) for name in OVERLAYS}
+    docs["base"] = render(k8s_copy / "base")
+    return docs
 
 
 @pytest.fixture(scope="module")
-def kind_docs(k8s_copy: Path) -> list[Doc]:
-    return render(k8s_copy / "overlays" / "kind")
+def local_docs(rendered: dict[str, list[Doc]]) -> list[Doc]:
+    return rendered["local"]
 
 
 def find(docs: list[Doc], kind: str, name: str) -> Doc:
@@ -78,25 +87,51 @@ def containers(spec: Doc) -> list[Doc]:
 
 
 def seed_job() -> Doc:
-    doc: Doc = yaml.safe_load((KIND_OVERLAY / "seed-job.yaml").read_text(encoding="utf-8"))
+    doc: Doc = yaml.safe_load((LOCAL_OVERLAY / "seed-job.yaml").read_text(encoding="utf-8"))
     return doc
+
+
+def cpu(value: str) -> Decimal:
+    """Kubernetes CPU quantity in cores (``100m``, ``1``)."""
+    return Decimal(value[:-1]) / 1000 if value.endswith("m") else Decimal(value)
+
+
+def memory(value: str) -> int:
+    """Kubernetes memory quantity in MiB (``128Mi``, ``1Gi``)."""
+    if value.endswith("Gi"):
+        return int(value[:-2]) * 1024
+    assert value.endswith("Mi"), value
+    return int(value[:-2])
+
+
+def pod_resources(spec: Doc) -> dict[str, Decimal]:
+    """Requests and limits a pod is charged against the quota (init containers run first)."""
+    totals: dict[str, Decimal] = {}
+    for key in ("requests", "limits"):
+        app_cpu = sum((cpu(c["resources"][key]["cpu"]) for c in spec["containers"]), Decimal(0))
+        app_mem = sum(memory(c["resources"][key]["memory"]) for c in spec["containers"])
+        init = spec.get("initContainers", [])
+        init_cpu = max((cpu(c["resources"][key]["cpu"]) for c in init), default=Decimal(0))
+        init_mem = max((memory(c["resources"][key]["memory"]) for c in init), default=0)
+        totals[f"{key}.cpu"] = max(app_cpu, init_cpu)
+        totals[f"{key}.memory"] = Decimal(max(app_mem, init_mem))
+    return totals
 
 
 # --- rendering ----------------------------------------------------------------------------------
 
 
 @needs_kubectl
-def test_kind_overlay_has_every_component(kind_docs: list[Doc]) -> None:
-    kinds = sorted({(d["kind"], d["metadata"]["name"]) for d in kind_docs})
+def test_local_overlay_has_every_component(local_docs: list[Doc]) -> None:
+    kinds = sorted({(d["kind"], d["metadata"]["name"]) for d in local_docs})
     assert kinds == [
         ("ConfigMap", "api-config"),
         ("Deployment", "api"),
-        ("EnvoyProxy", "kind-node-port"),
-        ("Gateway", NAMESPACE),
-        ("GatewayClass", "envoy"),
         ("HTTPRoute", "api"),
         ("Job", "migrate"),
+        ("LimitRange", "defaults"),
         ("Namespace", NAMESPACE),
+        ("ResourceQuota", NAMESPACE),
         ("Secret", "order-ops-secrets"),
         ("Service", "api"),
         ("Service", "postgres"),
@@ -105,45 +140,93 @@ def test_kind_overlay_has_every_component(kind_docs: list[Doc]) -> None:
 
 
 @needs_kubectl
-def test_namespaced_resources_are_in_order_ops_and_gatewayclass_is_not(
-    kind_docs: list[Doc],
+def test_cloud_overlay_has_no_secret_and_no_seed(rendered: dict[str, list[Doc]]) -> None:
+    kinds = {(d["kind"], d["metadata"]["name"]) for d in rendered["cloud"]}
+    assert ("Secret", "order-ops-secrets") not in kinds  # created out of band (SPEC §14.6)
+    assert all(name != "seed" for _, name in kinds)
+
+
+# --- application-layer limits (platform SPEC §3.1) ----------------------------------------------
+
+
+@needs_kubectl
+@pytest.mark.parametrize("overlay", OVERLAYS)
+def test_overlay_stays_in_the_application_layer(
+    rendered: dict[str, list[Doc]], overlay: str
 ) -> None:
-    for doc in kind_docs:
-        namespace = doc["metadata"].get("namespace")
-        if doc["kind"] in ("Namespace", "GatewayClass"):  # cluster-scoped
-            assert namespace is None, doc["kind"]
+    for doc in rendered[overlay]:
+        label = f"{overlay}: {doc['kind']}/{doc['metadata']['name']}"
+        assert doc["kind"] not in PLATFORM_KINDS, label
+        if doc["kind"] == "Namespace":
+            assert doc["metadata"]["name"] == NAMESPACE, label
         else:
-            assert namespace == NAMESPACE, f"{doc['kind']}/{doc['metadata']['name']}"
+            assert doc["metadata"].get("namespace") == NAMESPACE, label
+        if doc["kind"] == "Service":
+            assert doc["spec"].get("type", "ClusterIP") == "ClusterIP", label
+    for label, spec in pod_specs(rendered[overlay]):
+        assert not spec.get("hostNetwork"), label
+        for container in containers(spec):
+            assert all("hostPort" not in p for p in container.get("ports", [])), label
+
+
+@needs_kubectl
+@pytest.mark.parametrize("overlay", OVERLAYS)
+def test_namespace_joins_the_gateway_and_enforces_restricted_pods(
+    rendered: dict[str, list[Doc]], overlay: str
+) -> None:
+    labels = find(rendered[overlay], "Namespace", NAMESPACE)["metadata"]["labels"]
+    assert labels["gateway-access"] == "true"
+    assert labels["pod-security.kubernetes.io/enforce"] == "restricted"
+
+
+@needs_kubectl
+@pytest.mark.parametrize("overlay", OVERLAYS)
+def test_route_attaches_to_the_shared_gateway_with_the_overlay_host(
+    rendered: dict[str, list[Doc]], overlay: str
+) -> None:
+    routes = [d for d in rendered[overlay] if d["kind"] == "HTTPRoute"]
+    assert [r["metadata"]["name"] for r in routes] == ["api"]
+    (route,) = routes
+    assert route["spec"]["parentRefs"] == [{"name": "public", "namespace": "gateway"}]
+    assert route["spec"]["hostnames"] == [HOSTS[overlay]]
+    (rule,) = route["spec"]["rules"]
+    assert rule["matches"] == [{"path": {"type": "PathPrefix", "value": "/"}}]
+    assert rule["backendRefs"] == [{"name": "api", "port": 80}]
 
 
 # --- images and pods ----------------------------------------------------------------------------
 
 
 @needs_kubectl
-def test_every_image_has_an_explicit_tag(kind_docs: list[Doc]) -> None:
-    for label, spec in pod_specs(kind_docs):
+@pytest.mark.parametrize("overlay", OVERLAYS)
+def test_every_image_has_an_explicit_tag(rendered: dict[str, list[Doc]], overlay: str) -> None:
+    for label, spec in pod_specs(rendered[overlay]):
         for container in containers(spec):
             image = container["image"]
-            assert re.fullmatch(r"[a-z0-9./-]+:[A-Za-z0-9._-]+", image), f"{label}: {image}"
+            assert re.fullmatch(r"[a-z0-9./:-]+:[A-Za-z0-9._-]+", image), f"{label}: {image}"
             assert not image.endswith(":latest"), f"{label}: {image}"
 
 
 @needs_kubectl
-def test_kind_overlay_uses_the_placeholder_tag_make_replaces(kind_docs: list[Doc]) -> None:
-    images = {
-        c["image"]
-        for _, spec in pod_specs(kind_docs)
-        for c in containers(spec)
-        if c["image"].startswith(API_IMAGE)
-    }
-    assert images == {f"{API_IMAGE}:dev"}
+def test_overlays_use_the_placeholder_tag_make_replaces(rendered: dict[str, list[Doc]]) -> None:
+    for overlay in OVERLAYS:
+        images = {
+            c["image"]
+            for _, spec in pod_specs(rendered[overlay])
+            for c in containers(spec)
+            if c["image"].startswith(API_IMAGE)
+        }
+        assert images == {f"{API_IMAGE}:dev"}, overlay
     makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
-    assert "s|image: $(IMAGE):dev|image: $(IMAGE):$(TAG)|" in makefile
+    assert "IMAGE_PLACEHOLDER = order-ops-api:dev" in makefile
+    assert "sed 's|image: $(IMAGE_PLACEHOLDER)$$|image: $(IMAGE):$(TAG)|'" in makefile
 
 
 @needs_kubectl
-def test_pods_run_locked_down(kind_docs: list[Doc]) -> None:
-    for label, spec in pod_specs(kind_docs):
+@pytest.mark.parametrize("overlay", OVERLAYS)
+def test_pods_meet_the_restricted_profile(rendered: dict[str, list[Doc]], overlay: str) -> None:
+    docs = rendered[overlay] + ([seed_job()] if overlay == "local" else [])
+    for label, spec in pod_specs(docs):
         assert spec["automountServiceAccountToken"] is False, label
         assert spec["securityContext"]["runAsNonRoot"] is True, label
         assert spec["securityContext"]["seccompProfile"]["type"] == "RuntimeDefault", label
@@ -154,30 +237,74 @@ def test_pods_run_locked_down(kind_docs: list[Doc]) -> None:
 
 
 @needs_kubectl
-def test_api_containers_use_a_read_only_filesystem(kind_docs: list[Doc]) -> None:
-    for label, spec in pod_specs(kind_docs):
+def test_api_containers_use_a_read_only_filesystem(local_docs: list[Doc]) -> None:
+    for label, spec in pod_specs(local_docs):
         for container in containers(spec):
             if container["image"].startswith(API_IMAGE):
                 assert container["securityContext"]["readOnlyRootFilesystem"] is True, label
 
 
 @needs_kubectl
-def test_api_deployment_probes_resources_and_rollout(kind_docs: list[Doc]) -> None:
-    deployment = find(kind_docs, "Deployment", "api")
+def test_api_deployment_probes_resources_and_rollout(local_docs: list[Doc]) -> None:
+    deployment = find(local_docs, "Deployment", "api")
     (api,) = deployment["spec"]["template"]["spec"]["containers"]
 
     assert deployment["spec"]["replicas"] >= 2
     assert deployment["spec"]["strategy"]["rollingUpdate"]["maxUnavailable"] == 0
     assert api["readinessProbe"]["httpGet"]["path"] == "/health/ready"
     assert api["livenessProbe"]["httpGet"]["path"] == "/health"
-    assert set(api["resources"]["requests"]) == {"cpu", "memory"}
-    assert set(api["resources"]["limits"]) == {"cpu", "memory"}
     assert api["lifecycle"]["preStop"]["exec"]["command"][0] == "sleep"
 
 
 @needs_kubectl
-def test_database_url_comes_only_from_the_secret(kind_docs: list[Doc]) -> None:
-    for label, spec in pod_specs(kind_docs):
+def test_every_container_sets_requests_and_limits(local_docs: list[Doc]) -> None:
+    for label, spec in pod_specs([*local_docs, seed_job()]):
+        for container in containers(spec):
+            assert set(container["resources"]["requests"]) == {"cpu", "memory"}, label
+            assert set(container["resources"]["limits"]) == {"cpu", "memory"}, label
+
+
+@needs_kubectl
+def test_workloads_fit_the_quota_at_the_busiest_moments_of_a_release(
+    local_docs: list[Doc],
+) -> None:
+    """``make deploy`` runs the migrate Job before it changes the Deployment, so the two peaks
+    are: the Job next to the running pods, and the rollout with one surge pod plus one old pod
+    that still counts while it terminates (SPEC §14.3)."""
+    deployment = find(local_docs, "Deployment", "api")
+    replicas = deployment["spec"]["replicas"]
+    surge = deployment["spec"]["strategy"]["rollingUpdate"]["maxSurge"]
+    postgres = find(local_docs, "StatefulSet", "postgres")
+    jobs = [find(local_docs, "Job", "migrate"), seed_job()]
+
+    api = pod_resources(deployment["spec"]["template"]["spec"])
+    db = pod_resources(postgres["spec"]["template"]["spec"])
+    job = {key: max(pod_resources(j["spec"]["template"]["spec"])[key] for j in jobs) for key in api}
+    hard = find(local_docs, "ResourceQuota", NAMESPACE)["spec"]["hard"]
+
+    for key, value in hard.items():
+        limit = cpu(value) if key.endswith("cpu") else Decimal(memory(value))
+        during_job = api[key] * replicas + db[key] + job[key]
+        during_rollout = api[key] * (replicas + surge + 1) + db[key]
+        assert during_job <= limit, f"{key}: {during_job} while a Job runs, quota {value}"
+        assert during_rollout <= limit, f"{key}: {during_rollout} in a rollout, quota {value}"
+
+
+def test_deploy_runs_the_migration_before_changing_the_api() -> None:
+    makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+    recipe = makefile[makefile.index("\ndeploy:") :]
+    first = recipe.index("apply -l 'app.kubernetes.io/component!=api'")
+    wait = recipe.index("$(call wait_for_job,migrate)")
+    second = recipe.index("$(RENDER) | $(KCTL) apply -f -")
+    assert first < wait < second
+    api_file = (DEPLOY / "k8s" / "base" / "api.yaml").read_text(encoding="utf-8")
+    api = find(list(yaml.safe_load_all(api_file)), "Deployment", "api")
+    assert api["metadata"]["labels"]["app.kubernetes.io/component"] == "api"
+
+
+@needs_kubectl
+def test_database_url_comes_only_from_the_secret(local_docs: list[Doc]) -> None:
+    for label, spec in pod_specs([*local_docs, seed_job()]):
         for container in containers(spec):
             for env in container.get("env", []):
                 if env["name"] in ("ORDER_OPS_DATABASE_URL", "POSTGRES_PASSWORD"):
@@ -185,80 +312,67 @@ def test_database_url_comes_only_from_the_secret(kind_docs: list[Doc]) -> None:
                     assert env["valueFrom"]["secretKeyRef"]["name"] == "order-ops-secrets"
 
 
-# --- exposure -----------------------------------------------------------------------------------
-
-
 @needs_kubectl
-def test_only_the_api_is_routed_and_no_service_is_exposed(kind_docs: list[Doc]) -> None:
-    for doc in kind_docs:
-        if doc["kind"] == "Service":
-            assert doc["spec"].get("type", "ClusterIP") == "ClusterIP", doc["metadata"]["name"]
-    route = find(kind_docs, "HTTPRoute", "api")
+def test_only_the_api_is_routed(local_docs: list[Doc]) -> None:
+    route = find(local_docs, "HTTPRoute", "api")
     backends = [b["name"] for rule in route["spec"]["rules"] for b in rule["backendRefs"]]
     assert backends == ["api"]
-
-
-@needs_kubectl
-def test_kind_exposes_the_gateway_on_the_node_port_kind_maps(kind_docs: list[Doc]) -> None:
-    proxy = find(kind_docs, "EnvoyProxy", "kind-node-port")
-    service = proxy["spec"]["provider"]["kubernetes"]["envoyService"]
-    gateway = find(kind_docs, "Gateway", NAMESPACE)
-    cluster = yaml.safe_load((DEPLOY / "kind" / "cluster.yaml").read_text(encoding="utf-8"))
-    (mapping,) = cluster["nodes"][0]["extraPortMappings"]
-
-    assert service["type"] == "NodePort"
-    assert service["patch"]["value"]["spec"]["ports"] == [{"port": 80, "nodePort": 30080}]
-    assert gateway["spec"]["infrastructure"]["parametersRef"]["name"] == "kind-node-port"
-    assert gateway["spec"]["listeners"][0]["port"] == 80
-    assert mapping["containerPort"] == 30080
-    assert mapping["hostPort"] == 8088
-    assert mapping["listenAddress"] == "127.0.0.1"
 
 
 # --- what stays out of base ---------------------------------------------------------------------
 
 
 @needs_kubectl
-def test_base_has_no_secret_seed_or_environment_details(base_docs: list[Doc]) -> None:
-    kinds = {d["kind"] for d in base_docs}
-    assert "Secret" not in kinds  # each environment provides its own
-    assert "EnvoyProxy" not in kinds  # how the Gateway is exposed is an overlay decision
-    assert all(d["metadata"]["name"] != "seed" for d in base_docs)
-    for label, spec in pod_specs(base_docs):
+def test_base_has_no_secret_seed_or_environment_details(
+    rendered: dict[str, list[Doc]],
+) -> None:
+    base = rendered["base"]
+    assert "Secret" not in {d["kind"] for d in base}  # each environment provides its own
+    assert all(d["metadata"]["name"] != "seed" for d in base)
+    assert "hostnames" not in find(base, "HTTPRoute", "api")["spec"]  # set by the overlay
+    for label, spec in pod_specs(base):
         for container in containers(spec):
             image = container["image"]
             assert image == API_IMAGE or image.startswith("postgres:"), f"{label}: {image}"
 
 
-def test_seed_job_is_kind_only_and_never_writes_a_file() -> None:
+def test_seed_job_is_local_only_and_never_writes_a_file() -> None:
     job = seed_job()
     (container,) = job["spec"]["template"]["spec"]["containers"]
-    kustomization = (KIND_OVERLAY / "kustomization.yaml").read_text(encoding="utf-8")
+    local = (LOCAL_OVERLAY / "kustomization.yaml").read_text(encoding="utf-8")
+    cloud_dir = DEPLOY / "k8s" / "overlays" / "cloud"
 
     assert container["command"] == ["python", "-m", "scripts.seed", "--no-env-file"]
     assert container["image"] == f"{API_IMAGE}:dev"
     assert container["securityContext"]["readOnlyRootFilesystem"] is True
-    assert "seed-job.yaml" not in kustomization  # applied on demand by make kind-seed
+    assert "seed-job.yaml" not in local  # applied on demand by make deploy-seed
+    assert not list(cloud_dir.glob("seed*"))
+
+
+def test_no_cluster_or_gateway_definitions_remain() -> None:
+    assert not (DEPLOY / "kind").exists()  # the cluster comes from the platform repository
+    assert not (DEPLOY / "k8s" / "base" / "gateway.yaml").exists()
+    assert not (DEPLOY / "k8s" / "overlays" / "kind").exists()
 
 
 # --- secrets and image --------------------------------------------------------------------------
 
 
-def test_kind_secret_file_is_git_ignored() -> None:
+def test_local_secret_file_is_git_ignored() -> None:
     result = subprocess.run(  # noqa: S603 - fixed arguments, no shell
-        ["git", "check-ignore", "-q", str(KIND_OVERLAY / "secret.env")],  # noqa: S607
+        ["git", "check-ignore", "-q", str(LOCAL_OVERLAY / "secret.env")],  # noqa: S607
         cwd=ROOT,
         check=False,
     )
     assert result.returncode == 0
 
 
-def test_kind_secret_creates_matching_password_once(tmp_path: Path) -> None:
+def test_deploy_secret_creates_matching_password_once(tmp_path: Path) -> None:
     path = tmp_path / "secret.env"
 
-    assert kind_secret.ensure_secret_file(path) is True
+    assert deploy_secret.ensure_secret_file(path) is True
     first = path.read_text(encoding="utf-8")
-    assert kind_secret.ensure_secret_file(path) is False
+    assert deploy_secret.ensure_secret_file(path) is False
     assert path.read_text(encoding="utf-8") == first  # an existing cluster keeps its password
 
     values = dict(line.split("=", 1) for line in first.splitlines())
@@ -267,18 +381,18 @@ def test_kind_secret_creates_matching_password_once(tmp_path: Path) -> None:
     assert values["ORDER_OPS_DATABASE_URL"] == (
         f"postgresql+psycopg://order_ops:{password}@postgres:5432/order_ops"
     )
-    assert kind_secret.ensure_secret_file(tmp_path / "other.env") is True
+    assert deploy_secret.ensure_secret_file(tmp_path / "other.env") is True
     assert (tmp_path / "other.env").read_text(encoding="utf-8") != first  # random each time
 
 
-def test_kind_secret_main_reports_without_printing_the_password(
+def test_deploy_secret_main_reports_without_printing_the_password(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     path = tmp_path / "secret.env"
-    monkeypatch.setattr(kind_secret, "SECRET_PATH", path)
+    monkeypatch.setattr(deploy_secret, "SECRET_PATH", path)
 
-    assert kind_secret.main() == 0
-    assert kind_secret.main() == 0
+    assert deploy_secret.main() == 0
+    assert deploy_secret.main() == 0
 
     output = capsys.readouterr().out
     password = path.read_text(encoding="utf-8").split("\n")[0].split("=", 1)[1]

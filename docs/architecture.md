@@ -192,7 +192,8 @@ rejects those with 403, and no tool offers them. Items, currency and customer ca
 
 ## Deployment on Kubernetes
 
-Phase 8 runs the API and PostgreSQL in a local kind cluster; the MCP server stays on the user's
+The API and PostgreSQL run in the `order-ops` namespace of a shared k3d cluster; the cluster, the
+registry and the Gateway come from the platform repository. The MCP server stays on the user's
 machine (see the README and SPEC §14).
 
 ```mermaid
@@ -201,25 +202,25 @@ flowchart TB
         claude["Claude Code + mcp_server (stdio)"]
         curl["curl / browser"]
     end
-    subgraph cluster ["kind cluster"]
-        subgraph egs ["namespace envoy-gateway-system"]
-            envoy["Envoy proxy<br/>NodePort 30080"]
+    subgraph cluster ["k3d cluster apps"]
+        subgraph gwns ["namespace gateway (platform)"]
+            envoy["Envoy, Gateway public<br/>HTTP :80, host port 8088"]
         end
-        subgraph ns ["namespace order-ops"]
-            gw["Gateway + HTTPRoute"]
+        subgraph ns ["namespace order-ops<br/>gateway-access, Pod Security restricted, ResourceQuota"]
+            route["HTTPRoute api<br/>host order-ops.localhost"]
             svc["Service api"]
             api["Deployment api, 2 pods<br/>readiness /health/ready<br/>liveness /health"]
             pgsvc["Service postgres (headless)"]
             pg[("StatefulSet postgres<br/>PVC 1Gi")]
             mig["Job migrate<br/>alembic upgrade head"]
-            seed["Job seed (kind only)"]
+            seed["Job seed (local only)"]
             sec["Secret order-ops-secrets"]
             cm["ConfigMap api-config"]
         end
     end
-    claude -- "localhost:8088" --> envoy
-    curl -- "localhost:8088" --> envoy
-    gw -. "configures" .-> envoy
+    claude -- "order-ops.localhost:8088" --> envoy
+    curl -- "order-ops.localhost:8088" --> envoy
+    route -. "attaches to" .-> envoy
     envoy --> svc --> api --> pgsvc --> pg
     mig --> pgsvc
     seed --> pgsvc
@@ -229,10 +230,10 @@ flowchart TB
     cm -.-> api
 ```
 
-`make kind-deploy` builds the image, loads it into the cluster, applies the kind overlay with the
-new image tag, waits for the migrate Job and then for the rollout. Rolling updates keep both pods
-serving (`maxUnavailable: 0`, a short `preStop` pause), and the Postgres data survives pod restarts
-on its PersistentVolumeClaim.
+`make deploy` builds the image, pushes it to the platform's registry and applies the local overlay
+in two steps: everything except the API Deployment, then, once the migrate Job has succeeded, the
+Deployment with the new image tag. Rolling updates keep both pods serving (`maxUnavailable: 0`, a
+short `preStop` pause), and the Postgres data survives pod restarts on its PersistentVolumeClaim.
 
 ## Delivery pipeline
 
@@ -242,7 +243,8 @@ flowchart LR
     push --> ci["GitHub Actions<br/>ubuntu-latest + postgres:16 service"]
     ci --> lint["ruff check, ruff format --check,<br/>mypy strict"]
     ci --> test["pytest against real PostgreSQL<br/>migrations, coverage,<br/>MCP contract snapshot,<br/>manifest rules"]
-    ci --> smoke["deploy-smoke: kind cluster,<br/>make kind-up / kind-deploy / kind-seed,<br/>requests through the Gateway"]
+    ci --> smoke["deploy-smoke: platform make up,<br/>make deploy / deploy-seed,<br/>requests through the gateway"]
+    ci --> arm["arm64: build the image<br/>on an Arm runner, check /health"]
 ```
 
 The MCP tool reference ([mcp-tools.md](mcp-tools.md)) is generated from what the server

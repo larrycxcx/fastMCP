@@ -1,0 +1,18 @@
+# Cloud cluster (SPEC §14.6, Phase 10). A shell for now: it renders, so the tests check the
+# application-layer rules on it too. Phase 10 adds the real host name, rate limits and backups.
+# The Secret is created out of band, never from a file; there is no seed Job here.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+images:
+  - name: order-ops-api
+    newTag: dev  # replaced by `make deploy OVERLAY=cloud REGISTRY=ghcr.io/<owner>`
+patches:
+  - target:
+      kind: HTTPRoute
+      name: api
+    patch: |-
+      - op: add
+        path: /spec/hostnames
+        value: ["order-ops.example.com"]  # placeholder until the domain is chosen (Phase 10)

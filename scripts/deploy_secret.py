@@ -1,10 +1,10 @@
-"""Create the git-ignored dev Secret file for the kind overlay (SPEC §14.3).
+"""Create the git-ignored dev Secret file for the local overlay (SPEC §14.3).
 
-Writes ``deploy/k8s/overlays/kind/secret.env`` with a random PostgreSQL password and the matching
+Writes ``deploy/k8s/overlays/local/secret.env`` with a random PostgreSQL password and the matching
 database URL, unless the file already exists (an existing cluster keeps working). Nothing is
 printed except the path.
 
-Usage: ``python -m scripts.kind_secret``
+Usage: ``python -m scripts.deploy_secret``
 """
 
 import secrets
@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 SECRET_PATH = (
-    Path(__file__).resolve().parent.parent / "deploy" / "k8s" / "overlays" / "kind" / "secret.env"
+    Path(__file__).resolve().parent.parent / "deploy" / "k8s" / "overlays" / "local" / "secret.env"
 )
 DB_USER = "order_ops"
 DB_NAME = "order_ops"

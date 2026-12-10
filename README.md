@@ -22,8 +22,8 @@ What it shows:
 - **Testing**: about 270 tests against a real PostgreSQL database, ~99% coverage, ruff and
   strict mypy, GitHub Actions CI.
 - **Containers and Kubernetes**: a multi-arch, non-root image; Kustomize manifests with probes,
-  resource limits and locked-down pods; migrations as a Job; Gateway API with Envoy Gateway; a
-  local kind cluster built by `make`, and the same deployment smoke-tested in CI.
+  resource limits, quotas and locked-down pods; migrations as a Job; deployed to a shared k3d
+  cluster behind one Gateway API gateway, and the same deployment smoke-tested in CI.
 
 More detail:
 
@@ -66,12 +66,12 @@ mcp_server/
 migrations/          Alembic
 scripts/
   seed.py            demo data
-  kind_secret.py     dev Secret file for the kind cluster
+  deploy_secret.py   dev Secret file for the local overlay
   mcp_docs.py        generates docs/mcp-tools.md
 deploy/
-  kind/              kind cluster config (port mapping)
-  k8s/base/          environment-neutral manifests: api, postgres, migrate Job, Gateway
-  k8s/overlays/kind/ image tag, dev Secret, Envoy node port, seed Job
+  k8s/base/          application layer: namespace, quota, api, postgres, migrate Job, route
+  k8s/overlays/local/ host name, dev Secret, seed Job
+  k8s/overlays/cloud/ Phase 10 shell
 Dockerfile           multi-stage, non-root runtime image
 tests/
 ```
@@ -111,15 +111,16 @@ Tests use a separate database, `order_ops_test`, created by the Docker init scri
 drops and rebuilds its schema, and refuses to touch a database whose name does not end in
 `_test`. Without a database the PostgreSQL tests are skipped locally but fail in CI.
 
-GitHub Actions runs two jobs on every push and pull request:
+GitHub Actions runs three jobs on every push and pull request:
 
 - **test**: `make lint` and `make test` against a PostgreSQL 16 service container. This includes
-  rendering the Kubernetes manifests and checking their rules (probes, limits, locked-down pods,
-  secrets only from the Secret).
-- **deploy-smoke**: creates a throwaway kind cluster with the same `make kind-up`,
-  `make kind-deploy` and `make kind-seed` used locally, then sends an unauthenticated readiness
-  request and an authenticated API request through the Gateway. Seeded keys go to a file and are
-  masked, never printed to the public log.
+  rendering both Kubernetes overlays and checking their rules (application layer only, probes,
+  restricted pods, quota fit, secrets only from the Secret).
+- **deploy-smoke**: checks out the platform repository at a pinned tag, creates a throwaway
+  cluster with its `make up`, runs the same `make deploy-secret deploy deploy-seed` used
+  locally, then sends a readiness request and an authenticated API request through the
+  gateway. Seeded keys go to a file and are masked, never printed to the public log.
+- **arm64**: builds the image on an Arm runner and checks that it starts.
 
 ## Using the API
 
@@ -266,49 +267,56 @@ With the seed data:
   total ... CAD`) and waits for your confirmation.
 - *"Refund SHOP-1001."* Explains that the agent key is not allowed to refund.
 
-## Running on Kubernetes (kind)
+## Running on Kubernetes (shared k3d platform)
 
-The same API and PostgreSQL can run in a local [kind](https://kind.sigs.k8s.io/) cluster. The MCP
-server is not deployed: it stays a local stdio process and calls the cluster over HTTP.
+The same API and PostgreSQL run in a local Kubernetes cluster that several projects share. The
+cluster, its registry and the gateway come from the separate
+[platform](https://github.com/larrycxcx/platform) repository; this repository only holds the
+**application layer**: the `order-ops` namespace and what runs in it. The MCP server is not
+deployed: it stays a local stdio process and calls the cluster over HTTP.
 
 ### How Docker and Kubernetes fit together
 
-kind ("Kubernetes in Docker") runs a standard Kubernetes cluster whose node is a Docker
-container. Inside that node, Kubernetes runs the pods with its own container runtime, so the pods
-are containers inside a container.
+[k3d](https://k3d.io) runs [k3s](https://k3s.io), a small Kubernetes distribution, with its node
+as a Docker container. Inside that node, Kubernetes runs the pods with its own container runtime,
+so the pods are containers inside a container. The cloud cluster planned for Phase 10 runs the same
+k3s version on a virtual machine, so the manifests stay the same.
 
 ```mermaid
 flowchart TB
     subgraph host ["Developer machine (Windows, macOS or Linux)"]
-        tools["make, docker, kind, kubectl"]
+        tools["make, docker, kubectl"]
         devapi["make run<br/>API on :8000"]
         mcp["Claude Code + mcp_server<br/>(stdio)"]
         subgraph vm ["Docker engine (on Windows and macOS: a Linux VM)"]
-            images[("Docker images<br/>order-ops-api:&lt;git sha&gt;")]
             composedb[("Compose container fastmcp-db-1<br/>PostgreSQL :5433")]
-            subgraph node ["kind node container order-ops-control-plane"]
-                cp["Control plane<br/>apiserver, etcd, scheduler, controllers"]
+            registry[("registry container apps-registry<br/>localhost:5005")]
+            lb["k3d load balancer<br/>127.0.0.1:8088 → :80"]
+            subgraph node ["k3s node container k3d-apps-server-0"]
+                cp["Control plane<br/>apiserver, scheduler, controllers"]
                 kubelet["kubelet + containerd<br/>(the node's own runtime)"]
-                nodeimages[("Node image store")]
-                subgraph pods ["Pods, namespace order-ops"]
-                    envoy["Envoy proxy<br/>NodePort 30080"]
+                subgraph gw ["namespace gateway (platform repository)"]
+                    envoy["Envoy, Gateway public<br/>routes by host name"]
+                end
+                subgraph pods ["namespace order-ops (this repository)"]
                     api["api x2<br/>Deployment"]
                     pg[("postgres-0<br/>StatefulSet")]
                     jobs["migrate, seed<br/>Jobs"]
                 end
+                others["other projects'<br/>namespaces"]
                 pvc[("PVC on the node's disk")]
             end
         end
     end
 
-    tools -- "docker build" --> images
-    images -- "kind load" --> nodeimages
+    tools -- "docker push" --> registry
     tools -- "kubectl apply" --> cp
     cp -- "schedules pods" --> kubelet
-    kubelet -- "starts containers from" --> nodeimages
+    kubelet -- "pulls images from" --> registry
     devapi -- "localhost:5433" --> composedb
-    mcp -- "localhost:8088, mapped to node port 30080" --> envoy
-    envoy --> api --> pg
+    mcp -- "order-ops.localhost:8088" --> lb --> envoy
+    envoy -- "HTTPRoute api" --> api --> pg
+    envoy --> others
     jobs --> pg
     pg --- pvc
 ```
@@ -317,65 +325,76 @@ What this explains:
 
 - **Two separate databases.** `make run` uses the Compose container on port 5433; the cluster uses
   `postgres-0`. They share no data and no API keys.
-- **Why `kind load`.** The node runs its own containerd and does not see Docker's image store, so
-  each built image is copied into the node.
-- **Why port 8088 reaches the cluster.** kind maps `127.0.0.1:8088` on the host to port 30080 on
-  the node container, where the Envoy Service listens and routes by the Gateway API rules.
-- **`docker ps` shows one container for the whole cluster.** Pods are listed with `kubectl`.
+- **Images go through a registry.** `make deploy` pushes `localhost:5005/order-ops-api:<git sha>`
+  and the node pulls that same name, as a cloud cluster pulls from GHCR.
+- **One port, many projects.** Port 8088 reaches the platform's single Gateway, which picks the
+  project by host name: `order-ops.localhost` comes here. An unknown host name gets 404.
+- **`docker ps` shows a few containers for the whole cluster.** Pods are listed with `kubectl`.
 - **Who restarts what.** kubelet restarts crashed containers; the Deployment and StatefulSet
-  controllers recreate deleted pods. kind only creates the node.
-- **On a cloud provider** (EKS, GKE, OKE) the node is a virtual machine, the control plane is run
-  by the provider, and images come from a registry instead of `kind load`. The manifests are the
-  same.
+  controllers recreate deleted pods. k3d only creates the node.
+- **The namespace is a fence.** A ResourceQuota caps what order-ops may use, and Pod Security
+  `restricted` rejects any pod that would run as root or keep extra privileges.
 
 ### Commands
 
-Requirements: Docker, [kind](https://kind.sigs.k8s.io/docs/user/quick-start/#installation)
-(`winget install Kubernetes.kind` on Windows) and kubectl (included with Docker Desktop).
+Requirements: Docker, [k3d](https://k3d.io) (`winget install k3d.k3d` on Windows), kubectl
+(included with Docker Desktop), and a checkout of the platform repository.
 
 ```bash
-make kind-up       # cluster "order-ops" plus Envoy Gateway (Gateway API)
-make kind-secret   # random dev passwords in deploy/k8s/overlays/kind/secret.env (git-ignored)
-make kind-deploy   # build the image, load it, apply, run migrations, wait for the rollout
-make kind-seed     # demo data; prints the new API keys once
-curl http://localhost:8088/health/ready
-make kind-down     # delete the cluster
+# once, in the platform repository: cluster "apps", registry, gateway
+make up
+
+# here
+make deploy-secret   # random dev password in deploy/k8s/overlays/local/secret.env (git-ignored)
+make deploy          # build, push, run migrations, then roll out the API
+make deploy-seed     # demo data; prints the new API keys once
+curl http://order-ops.localhost:8088/health/ready
+make status          # pods, route, quota and recent events
+make undeploy        # delete the order-ops namespace and its data; other projects stay
 ```
 
+- **Host name:** browsers and curl resolve `*.localhost` by themselves; Python on Windows does
+  not, so the MCP server needs this line in `C:\Windows\System32\drivers\etc\hosts` (edit it as
+  administrator; `make hosts` in the platform repository prints all such lines):
+
+  ```text
+  127.0.0.1 order-ops.localhost
+  ```
+
 - **Keys:** the seed Job runs in a read-only container, so it cannot write `.env.local`; the keys
-  appear once in `make kind-seed`'s output (the Job's logs). They are different from the keys of
+  appear once in `make deploy-seed`'s output (the Job's logs). They are different from the keys of
   the Docker Compose database.
 - **Using the MCP server against the cluster:** start Claude Code (or `make mcp-inspect`) from a
   shell where the cluster's URL and an agent key override `.env.local`:
 
   ```powershell
-  $env:ORDER_OPS_API_URL = "http://localhost:8088/api/v1"
-  $env:ORDER_OPS_API_KEY = "<ACME_AGENT_API_KEY from make kind-seed>"
+  $env:ORDER_OPS_API_URL = "http://order-ops.localhost:8088/api/v1"
+  $env:ORDER_OPS_API_KEY = "<ACME_AGENT_API_KEY from make deploy-seed>"
   ```
 
-- **Port:** 8088 by default (8080 is often taken by local Java services). Change it with
-  `make kind-up KIND_HTTP_PORT=9090`; it is fixed when the cluster is created.
-- **Updating:** run `make kind-deploy` again. Each build gets a new tag (the git SHA, plus a
-  timestamp for uncommitted changes), so the API rolls out one pod at a time with no downtime.
-- **Manifests:** `deploy/k8s/base` is environment-neutral; `deploy/k8s/overlays/kind` adds the
-  image tag, the dev Secret and the node port for the Gateway. A later cloud overlay only changes
-  those details (SPEC §14.5).
+- **Updating:** run `make deploy` again. Each build gets a new tag (the git SHA, plus a timestamp
+  for uncommitted changes). The migrate Job runs first; only when it succeeds is the Deployment
+  changed, and the API then rolls out one pod at a time with no downtime. A failed migration
+  leaves the old pods serving.
+- **Manifests:** `deploy/k8s/base` is environment-neutral; `deploy/k8s/overlays/local` adds the
+  host name, the dev Secret and the seed Job. `overlays/cloud` is a shell for Phase 10
+  (SPEC §14.6). Settings: `CONTEXT` (default `k3d-apps`), `OVERLAY` (`local`), `REGISTRY`
+  (`localhost:5005`).
 - **When something is wrong:**
 
   ```bash
-  kubectl --context kind-order-ops -n order-ops get pods
-  kubectl --context kind-order-ops -n order-ops describe pod <name>   # events: probes, pulls
-  kubectl --context kind-order-ops -n order-ops logs deploy/api       # JSON request logs
-  kubectl --context kind-order-ops -n order-ops logs job/migrate
-  kubectl --context kind-order-ops get gateway,httproute -A
+  kubectl --context k3d-apps -n order-ops get pods
+  kubectl --context k3d-apps -n order-ops describe pod <name>   # events: probes, pulls, quota
+  kubectl --context k3d-apps -n order-ops logs deploy/api       # JSON request logs
+  kubectl --context k3d-apps -n order-ops logs job/migrate
+  kubectl --context k3d-apps get gateway,httproute -A
   ```
 
-  If `kind`'s path is not picked up yet after installing it, pass it: `make kind-up KIND=<path>`.
   For a terminal UI over the same information, [k9s](https://k9scli.io/) works with
-  `k9s --context kind-order-ops`.
+  `k9s --context k3d-apps`.
 
 `make image-multiarch` builds the image for `linux/amd64` and `linux/arm64` (Arm is what Oracle
-Cloud's free tier uses); with `REGISTRY=...` it also pushes.
+Cloud's free tier uses) and pushes it to `REGISTRY`.
 
 ## Design decisions and trade-offs
 
@@ -409,8 +428,8 @@ alternatives and costs for each.
 - **Simulated ERP.** ERP records live in their own table in the same database. A real ERP
   integration is out of scope.
 - **Out of scope:** frontend, real Shopify/NetSuite connections, user passwords or OAuth, message
-  queues, cloud deployment (the app runs locally and in kind; an Oracle Cloud deployment is only
-  outlined in SPEC §14.5).
+  queues, cloud deployment (the app runs locally and on the shared k3d cluster; an Oracle Cloud
+  deployment is only outlined in SPEC §14.6).
 
 ## Security notes
 

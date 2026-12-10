@@ -1,15 +1,15 @@
-# Environment-neutral manifests (SPEC §14.3). Overlays add the image tag, Secret, storage and
-# how the Gateway is exposed. Every resource names its namespace itself: Kustomize's `namespace:`
-# field would also stamp one on the cluster-scoped GatewayClass, which it does not recognise.
+# The application layer of order-ops, environment-neutral (SPEC §14.3). The cluster and the
+# Gateway come from the platform repository; overlays add the image, host name and Secret.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
   - namespace.yaml
+  - quota.yaml
   - configmap.yaml
   - postgres.yaml
   - migrate-job.yaml
   - api.yaml
-  - gateway.yaml
+  - route.yaml
 labels:
   - pairs:
       app.kubernetes.io/part-of: order-ops

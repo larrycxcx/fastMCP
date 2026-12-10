@@ -1,4 +1,9 @@
+# The project's namespace on the shared platform (platform SPEC §3.1): the label lets its
+# HTTPRoute attach to Gateway gateway/public, and every pod must meet the restricted profile.
 apiVersion: v1
 kind: Namespace
 metadata:
   name: order-ops
+  labels:
+    gateway-access: "true"
+    pod-security.kubernetes.io/enforce: restricted

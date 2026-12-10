@@ -1,5 +1,5 @@
 # Demo data for the local cluster only; never part of a cloud overlay. Not listed in
-# kustomization.yaml: `make kind-seed` applies it on demand, and the raw API keys appear once in
+# kustomization.yaml: `make deploy-seed` applies it on demand, and the raw API keys appear once in
 # its logs (the container cannot write .env.local).
 apiVersion: batch/v1
 kind: Job
@@ -27,6 +27,13 @@ spec:
         - name: seed
           image: order-ops-api:dev
           command: ["python", "-m", "scripts.seed", "--no-env-file"]
+          resources:  # counted against the namespace quota (SPEC §14.3)
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
           env:
             - name: ORDER_OPS_DATABASE_URL
               valueFrom:

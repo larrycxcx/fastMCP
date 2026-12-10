@@ -1,5 +1,5 @@
 # Runs `alembic upgrade head` once per release (not per pod, so replicas never race on the
-# schema). `make kind-deploy` deletes the previous run first: a Job cannot be changed in place.
+# schema). `make deploy` deletes the previous run first: a Job cannot be changed in place.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -23,6 +23,13 @@ spec:
         - name: wait-for-postgres  # apply creates everything at once; wait for the database
           image: postgres:16
           command: ["sh", "-c", "until pg_isready -h postgres -p 5432 -t 2; do sleep 2; done"]
+          resources:  # counted against the namespace quota (SPEC §14.3)
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
           securityContext:
             runAsUser: 999
             allowPrivilegeEscalation: false
@@ -33,6 +40,13 @@ spec:
         - name: migrate
           image: order-ops-api
           command: ["alembic", "upgrade", "head"]
+          resources:  # counted against the namespace quota (SPEC §14.3)
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
           env:
             - name: ORDER_OPS_DATABASE_URL
               valueFrom:

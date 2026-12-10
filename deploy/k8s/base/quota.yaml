@@ -1,0 +1,29 @@
+# Sized for the busiest moment of a release (SPEC §14.3): three API pods during a rolling update
+# (maxSurge 1), PostgreSQL and one Job. tests/test_deploy.py checks that the workloads fit.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: order-ops
+  namespace: order-ops
+spec:
+  hard:
+    requests.cpu: 500m
+    requests.memory: 1Gi
+    limits.cpu: "3"
+    limits.memory: 2560Mi
+---
+# Defaults for a container that forgets its resources; every container here sets them anyway.
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: defaults
+  namespace: order-ops
+spec:
+  limits:
+    - type: Container
+      defaultRequest:
+        cpu: 50m
+        memory: 64Mi
+      default:
+        cpu: 250m
+        memory: 256Mi

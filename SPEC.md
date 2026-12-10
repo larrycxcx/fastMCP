@@ -347,7 +347,7 @@ Must-have tests:
   - `scripts.seed --no-env-file` prints the keys and writes no file;
   - `kubectl kustomize` renders `deploy/k8s/overlays/local` and `deploy/k8s/overlays/cloud` without errors (no cluster needed);
   - on both rendered overlays: the application-layer limits, namespace labels, restricted pod settings, route and Secret rules of §14.3 hold; the seed Job appears only in `local`;
-  - the rendered workloads, with one surge API pod and one Job, fit the ResourceQuota (§14.3);
+  - the rendered workloads fit the ResourceQuota both while a Job runs and during a rollout with one surge and one terminating API pod (§14.3);
   - `secret.env` is git-ignored;
   - CI deploy-smoke and arm64 jobs as described in §14.5, separate from the unit-test job.
 
@@ -551,27 +551,32 @@ Rules (checked by tests on the rendered `local` and `cloud` overlays, §10):
     in every environment);
   - readiness `pg_isready`; resources: requests 100m / 256Mi, limits 1 CPU / 1Gi;
   - reachable only inside the namespace: no route.
-- **Migrations run as a Job, not an initContainer.** One run per release, not one per pod, so replicas never race on the schema. `make deploy` applies the manifests, waits for Postgres, runs the migrate Job to completion, then waits for the API rollout. A failed migration stops the deploy, and the old pods keep serving.
+- **Migrations run as a Job, not an initContainer.** One run per release, not one per pod, so replicas never race on the schema. `make deploy` applies everything except the API Deployment (which carries the label `app.kubernetes.io/component: api` for this), runs the migrate Job to completion, then applies the Deployment and waits for the rollout. A failed migration stops the deploy, and the old pods keep serving; the Job never runs during a rollout.
 - **Seed Job** exists only in the local overlay and is started on demand (`make deploy-seed`). It must never be part of the cloud overlay.
 - **Jobs** (migrate, seed) and their init containers set explicit requests and limits (requests
   50m / 64Mi, limits 250m / 256Mi), so they do not depend on LimitRange defaults.
 
 #### Resource quota
 
-The quota must leave room for the worst moment of a release: three API pods during the rolling
-update (`maxSurge: 1`), Postgres, and one Job.
+The quota must leave room for the two busiest moments of a release. Because `make deploy` runs the
+migrate Job before it changes the Deployment, they do not overlap:
+
+- **during the Job:** two API pods, Postgres and one Job;
+- **during the rollout:** four API pods (two, one surge pod from `maxSurge: 1`, and one old pod
+  that still counts against the quota while it terminates) and Postgres.
 
 | | CPU requests | Memory requests | CPU limits | Memory limits |
 |---|---|---|---|---|
-| API pods (3 during a rollout) | 300m | 384Mi | 1500m | 768Mi |
+| One API pod | 100m | 128Mi | 500m | 256Mi |
 | PostgreSQL | 100m | 256Mi | 1000m | 1Gi |
 | One Job | 50m | 64Mi | 250m | 256Mi |
-| **Sum** | 450m | 704Mi | 2750m | ~2Gi |
+| **During the Job** (2 API + Postgres + Job) | 350m | 576Mi | 2250m | 1792Mi |
+| **During the rollout** (4 API + Postgres) | 500m | 768Mi | 3000m | 2Gi |
 | **ResourceQuota `order-ops`** | **500m** | **1Gi** | **3000m** | **2560Mi** |
 
 The LimitRange sets defaults (requests 50m / 64Mi, limits 250m / 256Mi) for any container that
 forgets them. These values replace the order-ops row of Platform SPEC §8; a test checks that the
-sum of the rendered workloads, with one surge pod and one Job, fits the quota.
+rendered workloads fit the quota at both moments.
 
 ### 14.4 Local cluster
 

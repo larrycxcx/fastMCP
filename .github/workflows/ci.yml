@@ -29,39 +29,68 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - run: uv sync
       - run: make lint
-      - run: make test  # includes rendering the Kustomize overlay (kubectl ships with the runner)
+      - run: make test  # includes rendering both Kustomize overlays (kubectl ships with the runner)
 
-  # Deploys to a throwaway kind cluster with the same make targets used locally (SPEC §14).
+  # Deploys to a throwaway cluster made by the platform repository, with the same make targets
+  # used locally (SPEC §14.5).
   deploy-smoke:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     env:
-      KIND_VERSION: v0.33.0
+      K3D_VERSION: v5.9.0
+      PLATFORM_REPO: larrycxcx/platform
+      PLATFORM_REF: v0.1.0
+      HOST: order-ops.localhost:8088
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PLATFORM_REPO }}
+          ref: ${{ env.PLATFORM_REF }}
+          path: platform
       - uses: astral-sh/setup-uv@v5
-      - name: Install kind
+      - name: Install k3d
         run: |
-          curl -fsSLo kind "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-amd64"
-          sudo install -m 0755 kind /usr/local/bin/kind
-      - run: make kind-up
-      - run: make kind-deploy
+          curl -fsSLo k3d "https://github.com/k3d-io/k3d/releases/download/${K3D_VERSION}/k3d-linux-amd64"
+          sudo install -m 0755 k3d /usr/local/bin/k3d
+      - name: Platform (cluster, registry, gateway)
+        run: make -C platform up
+      - run: make deploy-secret deploy
       - name: Seed (keys go to a file, not to the public log)
-        run: make kind-seed > "$RUNNER_TEMP/seed.log"
-      - name: Check through the Gateway
+        run: make deploy-seed > "$RUNNER_TEMP/seed.log"
+      - name: Check through the gateway
         run: |
-          curl -fsS http://localhost:8088/health/ready
+          resolve="--resolve ${HOST}:127.0.0.1"
+          curl -fsS $resolve "http://${HOST}/health/ready"
           # The seed prints indented "  NAME=value" lines.
           key=$(sed -n 's/^[[:space:]]*ACME_VIEWER_API_KEY=//p' "$RUNNER_TEMP/seed.log")
           if [ -z "$key" ]; then echo "No ACME_VIEWER_API_KEY in the seed output" >&2; exit 1; fi
           echo "::add-mask::$key"
-          curl -fsS -H "Authorization: Bearer $key" "http://localhost:8088/api/v1/orders?limit=1" \
+          curl -fsS $resolve -H "Authorization: Bearer $key" "http://${HOST}/api/v1/orders?limit=1" \
             | grep -q '"items"'
-          echo "Authenticated request through the Gateway succeeded."
+          echo "Authenticated request through the gateway succeeded."
       - name: Diagnostics on failure
         if: failure()
         run: |
-          kubectl --context kind-order-ops get pods -A -o wide
-          kubectl --context kind-order-ops -n order-ops describe pods
-          kubectl --context kind-order-ops -n order-ops logs -l 'app.kubernetes.io/name in (api,postgres,migrate,seed)' --all-containers --tail=100 --prefix
-          kubectl --context kind-order-ops get gateway,httproute -A -o yaml
+          kubectl --context k3d-apps get pods -A -o wide
+          kubectl --context k3d-apps -n order-ops describe pods
+          kubectl --context k3d-apps -n order-ops get events --sort-by=.lastTimestamp
+          kubectl --context k3d-apps -n order-ops logs -l 'app.kubernetes.io/name in (api,postgres,migrate,seed)' --all-containers --tail=100 --prefix
+          kubectl --context k3d-apps get gateway,httproute -A -o yaml
+
+  # The cloud node is Arm: build the image natively there and check that it starts.
+  arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t order-ops-api:arm64 .
+      - name: Start the image and check /health (no database needed)
+        run: |
+          docker run -d --name api -p 8000:8000 order-ops-api:arm64
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:8000/health; then echo; exit 0; fi
+            sleep 1
+          done
+          docker logs api
+          exit 1
