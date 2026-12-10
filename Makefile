@@ -16,9 +16,12 @@ KCTL = $(KUBECTL) --context $(CONTEXT)
 OVERLAY_DIR = deploy/k8s/overlays/$(OVERLAY)
 # Manifests name the image order-ops-api:dev; make replaces it with the image it just pushed.
 IMAGE_PLACEHOLDER = order-ops-api:dev
+# A checkout of the platform repository, for its rule checker (`make check-layer`).
+PLATFORM_DIR ?= ../platform
+CHECK_LAYER = $(UV) run python $(PLATFORM_DIR)/tools/check_app_layer.py --namespace order-ops
 
 .PHONY: help install up down migrate seed run test lint format mcp-inspect mcp-docs \
-	image image-multiarch deploy-secret deploy deploy-seed undeploy status
+	image image-multiarch deploy-secret deploy deploy-seed undeploy status check-layer
 
 help:
 	@echo "install  - install dependencies into .venv"
@@ -38,6 +41,7 @@ help:
 	@echo "deploy-seed - load demo data (local overlay only) and print the new API keys (once)"
 	@echo "undeploy - delete the order-ops namespace, database included"
 	@echo "status   - pods, route and recent events of the order-ops namespace"
+	@echo "check-layer - the platform's rule checker on both overlays and the seed Job (PLATFORM_DIR)"
 
 install:
 	$(UV) sync
@@ -138,6 +142,13 @@ deploy-seed:
 # Removes this project only; the cluster, the gateway and other namespaces stay.
 undeploy:
 	$(KCTL) delete namespace order-ops --ignore-not-found --wait=true --timeout=180s
+
+# The platform's own check of the application-layer rules (platform SPEC §3.1, §6). The seed Job
+# is applied on its own, so it is checked without the namespace-wide rules.
+check-layer:
+	$(KUBECTL) kustomize deploy/k8s/overlays/local | $(CHECK_LAYER)
+	$(KUBECTL) kustomize deploy/k8s/overlays/cloud | $(CHECK_LAYER)
+	$(CHECK_LAYER) --partial < deploy/k8s/overlays/local/seed-job.yaml
 
 status:
 	$(KCTL) -n order-ops get pods,svc,httproute,resourcequota

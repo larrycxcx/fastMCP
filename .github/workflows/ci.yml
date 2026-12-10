@@ -4,6 +4,11 @@ on:
   push:
   pull_request:
 
+env:
+  # The platform repository and the tag this project is deployed against (platform SPEC §9).
+  PLATFORM_REPO: larrycxcx/platform
+  PLATFORM_REF: v0.1.0
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -30,6 +35,13 @@ jobs:
       - run: uv sync
       - run: make lint
       - run: make test  # includes rendering both Kustomize overlays (kubectl ships with the runner)
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PLATFORM_REPO }}
+          ref: ${{ env.PLATFORM_REF }}
+          path: platform
+      - name: Platform rule check of both overlays and the seed Job
+        run: make check-layer PLATFORM_DIR=platform
 
   # Deploys to a throwaway cluster made by the platform repository, with the same make targets
   # used locally (SPEC §14.5).
@@ -38,8 +50,6 @@ jobs:
     timeout-minutes: 25
     env:
       K3D_VERSION: v5.9.0
-      PLATFORM_REPO: larrycxcx/platform
-      PLATFORM_REF: v0.1.0
       HOST: order-ops.localhost:8088
     steps:
       - uses: actions/checkout@v4

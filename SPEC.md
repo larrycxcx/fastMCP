@@ -371,6 +371,7 @@ Must-have tests:
 - `make deploy-seed` — run the seed Job (local overlay only) and print its logs (the raw keys)
 - `make undeploy` — delete the `order-ops` namespace, including its database
 - `make status` — pods, route and recent events of the `order-ops` namespace
+- `make check-layer` — run the platform's rule checker (`tools/check_app_layer.py` in the `platform` checkout at `PLATFORM_DIR`, default `../platform`) on both overlays and the seed Job
 
 The cluster itself is created and removed by the `platform` repository (§14.4). `make up` / `make down` above stay the Docker Compose database for local development.
 
@@ -602,8 +603,9 @@ rendered workloads fit the quota at both moments.
 
 ### 14.5 CI
 
-- **test** (unchanged): lint and tests against a PostgreSQL service container, including rendering
-  both overlays and checking the rules of §14.3.
+- **test:** lint and tests against a PostgreSQL service container, including rendering both
+  overlays and checking the rules of §14.3, then `make check-layer` against the platform
+  repository at `PLATFORM_REF`.
 - **deploy-smoke:** check out the `platform` repository at a pinned tag (`PLATFORM_REF` in the
   workflow), run its `make up` to create a throwaway cluster, then `make deploy-secret deploy
   deploy-seed` here. Check `/health/ready` and one authenticated request through the gateway with

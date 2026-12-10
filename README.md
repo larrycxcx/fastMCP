@@ -115,7 +115,8 @@ GitHub Actions runs three jobs on every push and pull request:
 
 - **test**: `make lint` and `make test` against a PostgreSQL 16 service container. This includes
   rendering both Kubernetes overlays and checking their rules (application layer only, probes,
-  restricted pods, quota fit, secrets only from the Secret).
+  restricted pods, quota fit, secrets only from the Secret), and `make check-layer`: the platform
+  repository's shared rule checker at the pinned tag.
 - **deploy-smoke**: checks out the platform repository at a pinned tag, creates a throwaway
   cluster with its `make up`, runs the same `make deploy-secret deploy deploy-seed` used
   locally, then sends a readiness request and an authenticated API request through the
@@ -350,6 +351,7 @@ make deploy          # build, push, run migrations, then roll out the API
 make deploy-seed     # demo data; prints the new API keys once
 curl http://order-ops.localhost:8088/health/ready
 make status          # pods, route, quota and recent events
+make check-layer     # the platform's rule checker on both overlays (needs ../platform)
 make undeploy        # delete the order-ops namespace and its data; other projects stay
 ```
 
