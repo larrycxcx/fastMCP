@@ -228,6 +228,7 @@ def test_pods_meet_the_restricted_profile(rendered: dict[str, list[Doc]], overla
     docs = rendered[overlay] + ([seed_job()] if overlay == "local" else [])
     for label, spec in pod_specs(docs):
         assert spec["automountServiceAccountToken"] is False, label
+        assert spec["enableServiceLinks"] is False, label  # platform SPEC §6
         assert spec["securityContext"]["runAsNonRoot"] is True, label
         assert spec["securityContext"]["seccompProfile"]["type"] == "RuntimeDefault", label
         for container in containers(spec):

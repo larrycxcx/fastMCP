@@ -18,6 +18,7 @@ spec:
     spec:
       restartPolicy: Never
       automountServiceAccountToken: false
+      enableServiceLinks: false  # no injected *_PORT variables (platform SPEC §6)
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001

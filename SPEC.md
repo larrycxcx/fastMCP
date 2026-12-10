@@ -521,13 +521,15 @@ overlay's `EnvoyProxy` are removed: the Gateway belongs to the platform layer.
 
 Rules (checked by tests on the rendered `local` and `cloud` overlays, §10):
 
-- **Application-layer limits** (Platform SPEC §3.1): no Gateway, GatewayClass or EnvoyProxy; no
+- **Application-layer limits** (Platform SPEC §3.1): no Gateway, GatewayClass, EnvoyProxy or
+  gateway-level policy (route policies such as the cloud rate limit of §14.6 are allowed); no
   NodePort or LoadBalancer Services and no host ports; no cluster-scoped resources; every object in
   namespace `order-ops` (except the Namespace itself).
 - **Namespace** `order-ops` with labels `gateway-access: "true"` and
   `pod-security.kubernetes.io/enforce: restricted`. Every pod, init containers and Jobs included,
   must satisfy the restricted profile (non-root, no privilege escalation, all capabilities
-  dropped, `seccompProfile: RuntimeDefault`).
+  dropped, `seccompProfile: RuntimeDefault`), and every pod sets `automountServiceAccountToken:
+  false` and `enableServiceLinks: false` (Platform SPEC §6).
 - **Route:** one HTTPRoute `api` with `parentRefs` to Gateway `public` in namespace `gateway`,
   `hostnames` set by the overlay (`order-ops.localhost` locally), and one rule sending `/` to
   Service `api` port 80. The API keeps its own path prefix `/api/v1`; health endpoints stay at the
