@@ -144,8 +144,9 @@ undeploy:
 	$(KCTL) delete namespace order-ops --ignore-not-found --wait=true --timeout=180s
 
 # The platform's own check of the application-layer rules (platform SPEC §3.1, §6). The seed Job
-# is applied on its own, so it is checked without the namespace-wide rules.
-check-layer:
+# is applied on its own, so it is checked without the namespace-wide rules. The local overlay
+# needs its git-ignored secret.env to render, so a fresh checkout (CI) creates one first.
+check-layer: deploy-secret
 	$(KUBECTL) kustomize deploy/k8s/overlays/local | $(CHECK_LAYER)
 	$(KUBECTL) kustomize deploy/k8s/overlays/cloud | $(CHECK_LAYER)
 	$(CHECK_LAYER) --partial < deploy/k8s/overlays/local/seed-job.yaml
