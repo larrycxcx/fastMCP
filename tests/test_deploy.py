@@ -194,6 +194,15 @@ def test_route_attaches_to_the_shared_gateway_with_the_overlay_host(
     assert rule["backendRefs"] == [{"name": "api", "port": 80}]
 
 
+@needs_kubectl
+def test_cloud_route_is_declared_public_for_its_own_auth(rendered: dict[str, list[Doc]]) -> None:
+    """Platform SPEC §10: no SecurityPolicy, so the route says why it may be open."""
+    route = find(rendered["cloud"], "HTTPRoute", "api")
+    reason = route["metadata"]["annotations"]["platform.lcxwork.com/public"]
+    assert "API key" in reason
+    assert not any(d["kind"] == "SecurityPolicy" for d in rendered["cloud"])
+
+
 # --- images and pods ----------------------------------------------------------------------------
 
 

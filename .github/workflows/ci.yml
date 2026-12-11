@@ -7,7 +7,7 @@ on:
 env:
   # The platform repository and the tag this project is deployed against (platform SPEC §9).
   PLATFORM_REPO: larrycxcx/platform
-  PLATFORM_REF: v0.1.0
+  PLATFORM_REF: v0.4.0
 
 jobs:
   test:

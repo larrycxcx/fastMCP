@@ -619,9 +619,13 @@ rendered workloads fit the quota at both moments.
 To be refined before Phase 10 starts, together with the Platform SPEC's cloud phase. Expected
 differences, all in `overlays/cloud/`:
 
-- **Image:** `ghcr.io/<owner>/order-ops-api`, multi-arch, with an `imagePullSecret` if the package is private.
+- **Image:** `ghcr.io/<owner>/order-ops-api`, multi-arch, private, pulled with the platform's
+  `ghcr-pull` secret (platform SPEC §14 Q6).
 - **Host:** `order-ops.lcxwork.com` (the platform's cloud domain); HTTPS comes from the platform's
   Gateway listeners.
+- **Public route:** no `SecurityPolicy`, since the API authenticates every request itself; the
+  route carries the annotation `platform.lcxwork.com/public` with that reason, as platform SPEC
+  §10 requires, and `make check-layer` checks the cloud overlay with `--cloud`.
 - **Rate limiting:** an Envoy Gateway `BackendTrafficPolicy` attached to this project's HTTPRoute
   (a policy on the route, not on the shared Gateway). `/docs` is reachable only if explicitly
   enabled.

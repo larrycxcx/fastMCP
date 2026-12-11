@@ -16,3 +16,9 @@ patches:
       - op: add
         path: /spec/hostnames
         value: ["order-ops.lcxwork.com"]  # the cloud domain (platform SPEC §4)
+      # Public without a SecurityPolicy (platform SPEC §10): every endpoint but the health
+      # checks requires an API key, checked by the app itself.
+      - op: add
+        path: /metadata/annotations
+        value:
+          platform.lcxwork.com/public: "API with its own authentication: every endpoint except the health checks requires an API key"

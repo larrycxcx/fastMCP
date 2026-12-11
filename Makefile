@@ -148,7 +148,7 @@ undeploy:
 # needs its git-ignored secret.env to render, so a fresh checkout (CI) creates one first.
 check-layer: deploy-secret
 	$(KUBECTL) kustomize deploy/k8s/overlays/local | $(CHECK_LAYER)
-	$(KUBECTL) kustomize deploy/k8s/overlays/cloud | $(CHECK_LAYER)
+	$(KUBECTL) kustomize deploy/k8s/overlays/cloud | $(CHECK_LAYER) --cloud
 	$(CHECK_LAYER) --partial < deploy/k8s/overlays/local/seed-job.yaml
 
 status:
