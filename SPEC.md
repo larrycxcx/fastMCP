@@ -514,7 +514,7 @@ deploy/
     │   └── route.yaml        # HTTPRoute to gateway/public, / → api
     └── overlays/
         ├── local/            # host order-ops.localhost, local registry, dev Secret, seed Job
-        └── cloud/            # Phase 10: host order-ops.<domain>, GHCR, no seed
+        └── cloud/            # Phase 10: host order-ops.lcxwork.com, GHCR, no seed
 ```
 
 The old `deploy/kind/` directory, `base/gateway.yaml` (GatewayClass, Gateway) and the kind
@@ -620,7 +620,8 @@ To be refined before Phase 10 starts, together with the Platform SPEC's cloud ph
 differences, all in `overlays/cloud/`:
 
 - **Image:** `ghcr.io/<owner>/order-ops-api`, multi-arch, with an `imagePullSecret` if the package is private.
-- **Host:** `order-ops.<domain>`; HTTPS comes from the platform's Gateway listeners.
+- **Host:** `order-ops.lcxwork.com` (the platform's cloud domain); HTTPS comes from the platform's
+  Gateway listeners.
 - **Rate limiting:** an Envoy Gateway `BackendTrafficPolicy` attached to this project's HTTPRoute
   (a policy on the route, not on the shared Gateway). `/docs` is reachable only if explicitly
   enabled.

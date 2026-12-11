@@ -25,7 +25,7 @@ LOCAL_OVERLAY = DEPLOY / "k8s" / "overlays" / "local"
 NAMESPACE = "order-ops"
 API_IMAGE = "order-ops-api"
 OVERLAYS = ("local", "cloud")
-HOSTS = {"local": "order-ops.localhost", "cloud": "order-ops.example.com"}
+HOSTS = {"local": "order-ops.localhost", "cloud": "order-ops.lcxwork.com"}
 # Kinds a project may not define on the shared platform (platform SPEC §3.1).
 PLATFORM_KINDS = {"Gateway", "GatewayClass", "EnvoyProxy", "ClusterRole", "ClusterRoleBinding"}
 

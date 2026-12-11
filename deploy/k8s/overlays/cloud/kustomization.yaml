@@ -15,4 +15,4 @@ patches:
     patch: |-
       - op: add
         path: /spec/hostnames
-        value: ["order-ops.example.com"]  # placeholder until the domain is chosen (Phase 10)
+        value: ["order-ops.lcxwork.com"]  # the cloud domain (platform SPEC §4)
